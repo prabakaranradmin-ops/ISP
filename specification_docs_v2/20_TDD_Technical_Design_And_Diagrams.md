@@ -290,11 +290,17 @@ Two distinct enforcement paths exist, and conflating them causes real bugs:
 | Session type | Metered in | Enforced by | On breach |
 |---|---|---|---|
 | Subscriber (PPPoE, or MAB for a registered device) | `subscriber_session_history` | `fup.Scanner` | **Throttle** via CoA |
-| Voucher-backed hotspot | `hotspot_grants.bytes_used` | `hotspot.QuotaScanner` | **Disconnect** via PoD + revoke |
+| Voucher-backed hotspot | `hotspot_grant_sessions`, summed into `hotspot_grants.bytes_used` | `hotspot.QuotaScanner` | **Disconnect** via PoD + revoke |
 
 Voucher sessions cannot use the subscriber path: `chk_grant_has_exactly_one_source`
 means a voucher grant has no subscriber row, and `subscriber_session_history.subscriber_id`
 is `NOT NULL` with a foreign key. Hence the separate meter on the grant itself.
+A grant lasts hours and its device reconnects many times, each new session
+counting from zero, so the meter keeps each session's own running total
+(`hotspot_grant_sessions`, migration 079) against the one grant that
+authorised it, and the grant's usage is their sum. Assigning the latest
+session's total to the grant, as before, reset the voucher at every
+reconnection.
 A voucher disconnects rather than throttles because it is prepaid for a fixed
 volume — a crawl afterwards reads as a broken network rather than a spent
 voucher.
@@ -574,6 +580,7 @@ erDiagram
     nas_devices ||--o{ hotspot_devices : "registered at"
     hotspot_vouchers ||--o| hotspot_grants : "redeemed as"
     subscribers ||--o{ hotspot_grants : "or granted to"
+    hotspot_grants ||--o{ hotspot_grant_sessions : "metered as"
     invoices ||--o| document_archives : "archived"
     tickets ||--o{ ticket_status_history : "transitions"
     tickets ||--o{ sla_events : "breaches"

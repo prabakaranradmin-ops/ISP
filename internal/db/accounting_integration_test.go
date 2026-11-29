@@ -52,8 +52,9 @@ func freeUDPPort(t *testing.T) int {
 }
 
 // startAccountingDaemon runs the real daemon against the real store and returns
-// the accounting address to send to.
-func startAccountingDaemon(t *testing.T, database *db.DB) string {
+// the accounting address to send to. Each extra wires more of what
+// cmd/radiusd wires before the daemon starts.
+func startAccountingDaemon(t *testing.T, database *db.DB, extras ...func(*ispradius.RadiusDaemon)) string {
 	t.Helper()
 
 	authAddr := fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t))
@@ -64,6 +65,9 @@ func startAccountingDaemon(t *testing.T, database *db.DB) string {
 	daemon.SetAccountingStore(database.FUP())
 	daemon.SetAcctAddr(acctAddr)
 	daemon.SetMABQuerier(database.Hotspot())
+	for _, extra := range extras {
+		extra(daemon)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

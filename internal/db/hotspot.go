@@ -352,28 +352,91 @@ func (s *HotspotStore) GrantForSubscriber(ctx context.Context, mac string,
 // key, and a voucher grant has no subscriber by design — so the grant itself
 // carries the counter.
 //
-// Octets are assigned, not added: RADIUS interim updates report a running
-// total for the session, so accumulating them would multiply usage by the
-// number of updates received and exhaust a voucher in minutes.
+// A record reports its session's running total, so within a session the
+// octets are assigned, not added: adding would multiply usage by the number
+// of updates received and exhaust a voucher in minutes. Across sessions they
+// are added (migration 079). A device holds a grant for hours and reconnects
+// whenever its Wi-Fi drops, and each new session counts from zero again;
+// assigning that to the grant reset the voucher's usage at every
+// reconnection, so a 1 GB voucher never reached its cap as long as no single
+// session did. Each session's total is kept in hotspot_grant_sessions and
+// bytes_used is their sum.
+//
+// A session is charged to one grant: the live grant already metering it, or
+// else the one AuthorizeMAC authorises a new session by (the latest to
+// expire). Writing to every live grant of the MAC spent a second voucher on
+// traffic the first had already paid for. The session's first record makes
+// it the grant's disconnect target, so a late record from a session the
+// device has since replaced does not point the quota scan at a dead one.
 //
 // Reports whether a live grant matched, so the caller can count records for
 // sessions this system has no grant for rather than silently discarding them.
 func (s *HotspotStore) RecordGrantUsage(ctx context.Context, mac, sessionID, nasIP string, bytesUsed int64) (bool, error) {
-	const q = `
-		UPDATE hotspot_grants
-		   SET bytes_used     = $4,
-		       session_id     = COALESCE(NULLIF($2,''), session_id),
-		       nas_ip_address = COALESCE(NULLIF($3,'')::inet, nas_ip_address),
-		       last_seen_at   = NOW()
-		 WHERE mac_address = $1
-		   AND revoked_at IS NULL
-		   AND expires_at > NOW()`
-
-	tag, err := s.pool.Exec(ctx, q, mac, sessionID, nasIP, bytesUsed)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		return false, fmt.Errorf("db: begin record grant usage for %s: %w", mac, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Locking the grant serialises every record for it, which is what lets
+	// the session row be read, then written, then summed below without a
+	// concurrent record for the same grant slipping between.
+	var grantID int64
+	err = tx.QueryRow(ctx, `
+		SELECT g.id
+		  FROM hotspot_grants g
+		 WHERE g.mac_address = $1
+		   AND g.revoked_at IS NULL
+		   AND g.expires_at > NOW()
+		 ORDER BY EXISTS (SELECT 1 FROM hotspot_grant_sessions gs
+		                   WHERE gs.grant_id = g.id AND gs.nas_ip = $2 AND gs.session_id = $3) DESC,
+		          g.expires_at DESC, g.id DESC
+		 LIMIT 1
+		   FOR UPDATE OF g`, mac, nasIP, sessionID).Scan(&grantID)
+	if isNoRows(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("db: find grant for %s: %w", mac, err)
+	}
+
+	// The highest total the session has reported: its counters only grow, so
+	// a smaller one is a record that arrived late.
+	tag, err := tx.Exec(ctx, `
+		UPDATE hotspot_grant_sessions
+		   SET bytes = GREATEST(bytes, $4), last_seen_at = NOW()
+		 WHERE grant_id = $1 AND nas_ip = $2 AND session_id = $3`,
+		grantID, nasIP, sessionID, bytesUsed)
+	if err != nil {
+		return false, fmt.Errorf("db: record session usage for grant %d: %w", grantID, err)
+	}
+	newSession := tag.RowsAffected() == 0
+	if newSession {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO hotspot_grant_sessions (grant_id, nas_ip, session_id, bytes)
+			VALUES ($1, $2, $3, $4)`, grantID, nasIP, sessionID, bytesUsed); err != nil {
+			return false, fmt.Errorf("db: record session usage for grant %d: %w", grantID, err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE hotspot_grants g
+		   SET bytes_used     = (SELECT COALESCE(SUM(bytes), 0)
+		                           FROM hotspot_grant_sessions WHERE grant_id = g.id),
+		       session_id     = CASE WHEN $2 OR g.session_id IS NULL
+		                             THEN COALESCE(NULLIF($3, ''), g.session_id)
+		                             ELSE g.session_id END,
+		       nas_ip_address = CASE WHEN $2 OR g.nas_ip_address IS NULL
+		                             THEN COALESCE(NULLIF($4, '')::inet, g.nas_ip_address)
+		                             ELSE g.nas_ip_address END,
+		       last_seen_at   = NOW()
+		 WHERE g.id = $1`, grantID, newSession, sessionID, nasIP); err != nil {
 		return false, fmt.Errorf("db: record grant usage for %s: %w", mac, err)
 	}
-	return tag.RowsAffected() > 0, nil
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("db: commit grant usage for %s: %w", mac, err)
+	}
+	return true, nil
 }
 
 // ListGrantsOverCap returns live voucher grants that have reached their cap.

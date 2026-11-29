@@ -77,6 +77,8 @@ var truncateOrder = []string{
 	"webhook_endpoints",
 	"api_keys",
 	// Migration 034. grants and vouchers before nas_devices/subscribers.
+	// Migration 079's per-session usage before the grants it belongs to.
+	"hotspot_grant_sessions",
 	"hotspot_grants",
 	"hotspot_vouchers",
 	"hotspot_devices",

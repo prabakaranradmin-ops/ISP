@@ -376,6 +376,21 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **A voucher's data cap counts every session, not only the current one
+  (2026-11-29, migration 079).** `RecordGrantUsage` assigned each record's
+  running total to the grant. Right within a session, wrong across them: a
+  device holds a grant for hours and reconnects whenever its Wi-Fi drops or
+  the phone sleeps (and the success page tells it to), and each new session
+  counts from zero. Every reconnection reset the voucher, so a 1 GB voucher
+  never ran out while no single session reached 1 GB. Shown through real
+  accounting over UDP and the real quota scan before the fix: 700 MB then
+  400 MB read as 400 MB. Usage was also written to every live grant of the
+  MAC, so a second voucher redeemed on top was spent on the first one's
+  traffic. Now each session's highest total is kept in
+  `hotspot_grant_sessions` against the one grant that authorised it, and
+  `bytes_used` is their sum; a session's first record makes it the
+  disconnect target, so a late record from an ended session does not. The
+  migration carries over what grants had already counted.
 - **An Interim-Update puts back a live row that was lost (2026-11-29).**
   Only an Accounting-Start ever wrote a `live_sessions` row. One removed by
   the staleness sweep after 30 minutes without updates (a backhaul outage,

@@ -10,10 +10,16 @@ package db_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"layeh.com/radius/rfc2866"
 
 	"github.com/maaransoft/isp-bss-oss/internal/db"
 	"github.com/maaransoft/isp-bss-oss/internal/hotspot"
+	ispradius "github.com/maaransoft/isp-bss-oss/internal/radius"
 )
 
 // seedRedeemedVoucher creates a voucher with the given cap and redeems it for
@@ -75,6 +81,317 @@ func TestFR_HSP_001_UsageIsMeteredOnTheGrant(t *testing.T) {
 	}
 	if used != 800_000_000 {
 		t.Errorf("octets must be assigned, not accumulated: want 800000000, got %d", used)
+	}
+}
+
+// grantUsage reads what the quota scan compares against the cap, and the
+// session a disconnect would be sent to.
+func grantUsage(ctx context.Context, t *testing.T, pool *pgxpool.Pool, grantID int64) (used int64, sessionID, nasIP string) {
+	t.Helper()
+	if err := pool.QueryRow(ctx, `
+		SELECT bytes_used, COALESCE(session_id,''), COALESCE(host(nas_ip_address),'')
+		  FROM hotspot_grants WHERE id = $1`, grantID).Scan(&used, &sessionID, &nasIP); err != nil {
+		t.Fatalf("read grant %d: %v", grantID, err)
+	}
+	return used, sessionID, nasIP
+}
+
+// TestFR_HSP_001_AVoucherCountsEverySessionItsDeviceOpens — a voucher's cap
+// is for the voucher, and a device holds one for hours, reconnecting
+// whenever its Wi-Fi drops, the phone sleeps, or the success page's "turn
+// Wi-Fi off and on" is followed. Each reconnection is a new RADIUS session
+// whose counters start again at zero. Assigning the session's running total
+// to the grant reset its usage at every reconnection, so a 1 GB voucher
+// never reached its cap as long as no single session did.
+func TestFR_HSP_001_AVoucherCountsEverySessionItsDeviceOpens(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedNAS(ctx, t, pool, 1, "203.0.113.10", true)
+	store := database.Hotspot()
+
+	const mac = "AA:BB:CC:DD:EE:11"
+	const gb = 1_000_000_000
+	grantID := seedRedeemedVoucher(ctx, t, store, "hash-two-sessions", mac, gb)
+
+	record := func(session string, bytes int64) {
+		t.Helper()
+		matched, err := store.RecordGrantUsage(ctx, mac, session, "10.10.0.1", bytes)
+		if err != nil || !matched {
+			t.Fatalf("RecordGrantUsage(%s, %d): matched=%v err=%v", session, bytes, matched, err)
+		}
+	}
+
+	// The first session: Start, an interim update, its Stop.
+	record("sess-a", 0)
+	record("sess-a", 500_000_000)
+	record("sess-a", 700_000_000)
+
+	// The device reconnects: a new session, counting from zero again.
+	record("sess-b", 0)
+	if used, sid, _ := grantUsage(ctx, t, pool, grantID); used != 700_000_000 || sid != "sess-b" {
+		t.Fatalf("after the reconnect: want 700000000 used on sess-b, got %d on %q — "+
+			"a new session's zero must not wipe what the voucher already used", used, sid)
+	}
+	record("sess-b", 400_000_000)
+	if used, _, _ := grantUsage(ctx, t, pool, grantID); used != 1_100_000_000 {
+		t.Fatalf("want both sessions counted (1100000000), got %d", used)
+	}
+
+	over, err := store.ListGrantsOverCap(ctx, 100)
+	if err != nil {
+		t.Fatalf("ListGrantsOverCap: %v", err)
+	}
+	if len(over) != 1 || over[0].GrantID != grantID {
+		t.Fatalf("a voucher past its cap across two sessions must be found, got %+v", over)
+	}
+	// The disconnect goes to the session that is running, not the one that
+	// already ended.
+	if over[0].SessionID != "sess-b" || over[0].NASIP != "10.10.0.1" {
+		t.Errorf("the scan must carry the live session, got %+v", over[0])
+	}
+}
+
+// TestFR_HSP_001_ALateRecordFromAnEndedSessionIsNotCountedTwice — accounting
+// is retransmitted and can arrive late, so a record for a session the
+// device has since replaced must neither add that session's usage again nor
+// point the grant's disconnect at the dead session.
+func TestFR_HSP_001_ALateRecordFromAnEndedSessionIsNotCountedTwice(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedNAS(ctx, t, pool, 1, "203.0.113.10", true)
+	store := database.Hotspot()
+
+	const mac = "AA:BB:CC:DD:EE:12"
+	grantID := seedRedeemedVoucher(ctx, t, store, "hash-late", mac, 10_000_000_000)
+
+	record := func(session string, bytes int64) {
+		t.Helper()
+		if matched, err := store.RecordGrantUsage(ctx, mac, session, "10.10.0.1", bytes); err != nil || !matched {
+			t.Fatalf("RecordGrantUsage(%s, %d): matched=%v err=%v", session, bytes, matched, err)
+		}
+	}
+	record("sess-a", 0)
+	record("sess-a", 600_000_000)
+	record("sess-b", 0)
+	record("sess-b", 100_000_000)
+	// sess-a's Stop, retransmitted after sess-b began.
+	record("sess-a", 600_000_000)
+	// An interim update for sess-a that was overtaken by a later one.
+	record("sess-a", 300_000_000)
+
+	used, sid, _ := grantUsage(ctx, t, pool, grantID)
+	if used != 700_000_000 {
+		t.Errorf("want 600000000 + 100000000 = 700000000 used, got %d", used)
+	}
+	if sid != "sess-b" {
+		t.Errorf("a late record for an ended session must not become the disconnect target, got %q", sid)
+	}
+
+	record("sess-b", 250_000_000)
+	if used, _, _ := grantUsage(ctx, t, pool, grantID); used != 850_000_000 {
+		t.Errorf("want 600000000 + 250000000 = 850000000 used, got %d", used)
+	}
+}
+
+// TestFR_HSP_001_RecordsArrivingTogetherAreAllCounted — radiusd handles
+// accounting concurrently, and a grant's total is a sum over its sessions.
+// Under READ COMMITTED an UPDATE that waited for another transaction's lock
+// on the grant re-reads that one row and nothing else, so two records summing
+// at once would each miss the other's session and leave the total short.
+//
+// Made deterministic rather than left to timing: the test holds the grant's
+// row lock until both records are queued behind it, which is the moment the
+// race needs.
+func TestFR_HSP_001_RecordsArrivingTogetherAreAllCounted(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedNAS(ctx, t, pool, 1, "203.0.113.10", true)
+	store := database.Hotspot()
+
+	const mac = "AA:BB:CC:DD:EE:14"
+	grantID := seedRedeemedVoucher(ctx, t, store, "hash-together", mac, 100_000_000_000)
+
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = hold.Rollback(ctx) }()
+	if _, err := hold.Exec(ctx, `SELECT id FROM hotspot_grants WHERE id = $1 FOR UPDATE`, grantID); err != nil {
+		t.Fatalf("lock grant: %v", err)
+	}
+
+	var lockWaitersBefore int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_stat_activity
+		 WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&lockWaitersBefore); err != nil {
+		t.Fatalf("count lock waiters: %v", err)
+	}
+
+	const each = 100_000_000
+	errs := make(chan error, 2)
+	for _, session := range []string{"sess-x", "sess-y"} {
+		go func() {
+			matched, err := store.RecordGrantUsage(ctx, mac, session, "10.10.0.1", each)
+			if err == nil && !matched {
+				err = fmt.Errorf("%s: no grant matched", session)
+			}
+			errs <- err
+		}()
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			 WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting); err != nil {
+			t.Fatalf("count lock waiters: %v", err)
+		}
+		if waiting-lockWaitersBefore >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("both records never queued behind the grant's lock (%d waiting)", waiting-lockWaitersBefore)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := hold.Commit(ctx); err != nil {
+		t.Fatalf("release grant: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("RecordGrantUsage: %v", err)
+		}
+	}
+
+	if used, _, _ := grantUsage(ctx, t, pool, grantID); used != 2*each {
+		t.Errorf("want both sessions counted (%d), got %d", 2*each, used)
+	}
+}
+
+// TestFR_HSP_001_UsageIsChargedToOneGrant — a device that redeems a second
+// voucher while its first is still live holds two grants. A session is
+// authorised by one of them and is that grant's usage; charging it to both
+// spent the second voucher's cap on traffic the first already paid for.
+func TestFR_HSP_001_UsageIsChargedToOneGrant(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedNAS(ctx, t, pool, 1, "203.0.113.10", true)
+	store := database.Hotspot()
+
+	const mac = "AA:BB:CC:DD:EE:13"
+	first := seedRedeemedVoucher(ctx, t, store, "hash-first", mac, 10_000_000_000)
+	if matched, err := store.RecordGrantUsage(ctx, mac, "sess-a", "10.10.0.1", 400_000_000); err != nil || !matched {
+		t.Fatalf("RecordGrantUsage: matched=%v err=%v", matched, err)
+	}
+	second := seedRedeemedVoucher(ctx, t, store, "hash-second", mac, 10_000_000_000)
+	if matched, err := store.RecordGrantUsage(ctx, mac, "sess-a", "10.10.0.1", 500_000_000); err != nil || !matched {
+		t.Fatalf("RecordGrantUsage: matched=%v err=%v", matched, err)
+	}
+
+	if used, _, _ := grantUsage(ctx, t, pool, first); used != 500_000_000 {
+		t.Errorf("the session's own grant: want 500000000, got %d", used)
+	}
+	if used, _, _ := grantUsage(ctx, t, pool, second); used != 0 {
+		t.Errorf("a grant the session was not authorised by must not be charged for it, got %d", used)
+	}
+}
+
+// voucherPoD records the disconnects the quota scan sends.
+type voucherPoD struct{ sent []string }
+
+func (p *voucherPoD) Disconnect(_ context.Context, nasIP, sessionID string) error {
+	p.sent = append(p.sent, nasIP+"/"+sessionID)
+	return nil
+}
+
+// TestFR_HSP_001_AReconnectingDeviceStillRunsOutOfItsVoucher sends a
+// voucher device's accounting the way a MikroTik does — over UDP to the real
+// daemon, wired as cmd/radiusd wires it — through one session, a
+// reconnection and part of a second, and then runs the real quota scan.
+// Neither session reaches the cap; the two together do.
+func TestFR_HSP_001_AReconnectingDeviceStillRunsOutOfItsVoucher(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedNAS(ctx, t, pool, 1, "203.0.113.10", true)
+	store := database.Hotspot()
+
+	const mac = "AA:BB:CC:DD:EE:21"
+	grantID := seedRedeemedVoucher(ctx, t, store, "hash-e2e-reconnect", mac, 1_000_000_000)
+
+	acctAddr := startAccountingDaemon(t, database, func(d *ispradius.RadiusDaemon) {
+		d.SetGrantUsageDB(store)
+	})
+	send := func(session string, status rfc2866.AcctStatusType, in, out uint32) {
+		t.Helper()
+		sendAccounting(t, acctAddr, acctPacket(t, acctPacketOpts{
+			SessionID: session, Username: mac, Status: status,
+			InputOctets: in, OutputOctets: out, NASIP: "198.51.100.4",
+		}))
+	}
+
+	send("hs-a", rfc2866.AcctStatusType_Value_Start, 0, 0)
+	send("hs-a", rfc2866.AcctStatusType_Value_InterimUpdate, 300_000_000, 100_000_000)
+	send("hs-a", rfc2866.AcctStatusType_Value_Stop, 500_000_000, 200_000_000)
+	send("hs-b", rfc2866.AcctStatusType_Value_Start, 0, 0)
+	send("hs-b", rfc2866.AcctStatusType_Value_InterimUpdate, 250_000_000, 150_000_000)
+
+	if used, sid, nas := grantUsage(ctx, t, pool, grantID); used != 1_100_000_000 || sid != "hs-b" || nas != "198.51.100.4" {
+		t.Fatalf("want 1100000000 used on hs-b at 198.51.100.4, got %d on %q at %q", used, sid, nas)
+	}
+
+	pod := &voucherPoD{}
+	ended, err := hotspot.NewQuotaScanner(store, pod, 0).ScanOnce(ctx)
+	if err != nil {
+		t.Fatalf("ScanOnce: %v", err)
+	}
+	if ended != 1 {
+		t.Fatalf("a voucher whose two sessions passed its cap must be ended, %d were", ended)
+	}
+	if len(pod.sent) != 1 || pod.sent[0] != "198.51.100.4/hs-b" {
+		t.Errorf("the disconnect must go to the session that is running, got %v", pod.sent)
+	}
+	if sub, err := store.AuthorizeMAC(ctx, mac, 1); err != nil || sub != nil {
+		t.Errorf("the spent voucher must stop authorising its device: sub=%+v err=%v", sub, err)
+	}
+}
+
+// TestFR_HSP_001_TheAppRoleCanMeterAVoucher — radiusd runs as bss_app, and a
+// table it cannot write fails every voucher record into an error counter,
+// leaving every cap unenforced without a single failed request to show it.
+func TestFR_HSP_001_TheAppRoleCanMeterAVoucher(t *testing.T) {
+	_, pool := newTestDB(t)
+	ctx := context.Background()
+
+	var exists bool
+	if err := pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bss_app')`).Scan(&exists); err != nil {
+		t.Fatalf("look up bss_app: %v", err)
+	}
+	if !exists {
+		t.Skip("bss_app does not exist in this database; migration 019 did not run")
+	}
+	for _, table := range []string{"hotspot_grants", "hotspot_grant_sessions"} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE"} {
+			var ok bool
+			if err := pool.QueryRow(ctx,
+				`SELECT has_table_privilege('bss_app', $1, $2)`, table, priv).Scan(&ok); err != nil {
+				t.Fatalf("has_table_privilege(%s, %s): %v", table, priv, err)
+			}
+			if !ok {
+				t.Errorf("bss_app lacks %s on %s, which RecordGrantUsage needs", priv, table)
+			}
+		}
 	}
 }
 
