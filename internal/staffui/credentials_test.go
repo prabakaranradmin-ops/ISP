@@ -258,9 +258,12 @@ func TestNoRecoverablePasswordIsStatedNotShownAsBlank(t *testing.T) {
 		t.Fatalf("want a rendered page, got %d", rec.Code)
 	}
 	body := pageText(rec.Body.String())
-	// Whatever the wording, the page must not present an empty value as the
-	// password.
-	if strings.Contains(body, "Password: \"\"") || strings.Contains(body, "password is \"\"") {
+	if !strings.Contains(body, "No stored password to show") {
+		t.Errorf("the page does not say there is no stored password: %s", firstLines(body))
+	}
+	// A blank password renders as the label with nothing after it, not as
+	// quotes, so look for the label itself.
+	if strings.Contains(body, "Password:") {
 		t.Errorf("an unrecoverable password was rendered as blank: %s", firstLines(body))
 	}
 }

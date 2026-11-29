@@ -89,9 +89,16 @@ func TestFR_AAA_002_OnlyNetworkRolesGetDisconnectOnTheReport(t *testing.T) {
 			t.Errorf("%s gets no disconnect button", role)
 		}
 	}
-	w := runSessions(h, "billing_admin", "GET", "/staff/sessions?tab=limits", nil)
-	if w.Code == 200 && strings.Contains(w.Body.String(), "/disconnect\"") {
-		t.Error("billing gets a disconnect button")
+	for _, role := range []string{"billing_admin", "csr", "technician"} {
+		w := runSessions(h, role, "GET", "/staff/sessions?tab=limits", nil)
+		if w.Code != 200 || !strings.Contains(visibleText(w.Body.String()), "sharing-home") {
+			t.Errorf("%s cannot read the report: %d", role, w.Code)
+		}
+		// The buttons' action is ".../disconnect?tab=limits", so match the
+		// path alone: matching it with a closing quote never matches at all.
+		if strings.Contains(w.Body.String(), "/disconnect") {
+			t.Errorf("%s gets a disconnect button", role)
+		}
 	}
 }
 
