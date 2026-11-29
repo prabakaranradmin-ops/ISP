@@ -81,6 +81,7 @@ type stubSessionCtl struct {
 	overrides []stubSpeedOverride
 	cleared   []int
 	setErr    error
+	gotNAS    []string // the NAS each lookup named, "" for none
 }
 
 // stubSpeedOverride is one recorded SetSpeedOverride call.
@@ -90,7 +91,10 @@ type stubSpeedOverride struct {
 	ExpiresAt    *time.Time
 }
 
-func (s *stubSessionCtl) ResolveSessionSubscriber(context.Context, string) (int, string, error) {
+func (s *stubSessionCtl) ResolveSessionSubscriber(_ context.Context, _, onNAS string) (int, string, error) {
+	s.mu.Lock()
+	s.gotNAS = append(s.gotNAS, onNAS)
+	s.mu.Unlock()
 	return s.subscriberID, s.nasIP, s.resolveErr
 }
 
@@ -383,6 +387,55 @@ func TestDisconnectSession_UnresolvedReturns404(t *testing.T) {
 	}
 	if len(tasks.snapshot()) != 0 {
 		t.Error("no task may be enqueued for an unresolved session")
+	}
+}
+
+// TestFR_AAA_003_ASessionIsNamedWithItsNAS — two NASes can issue one session
+// id. ?nas_ip= names which; without it, an id more than one NAS holds is a
+// 409 rather than a guess, since a guess sent the disconnect (or the
+// throttle) to someone else's session.
+func TestFR_AAA_003_ASessionIsNamedWithItsNAS(t *testing.T) {
+	serve := func(ctl *stubSessionCtl, tasks *stubTaskEnqueuer, target, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		h := api.NewHandler(api.HandlerDeps{
+			DB: &stubDB{}, KYC: &stubKYC{}, Wallet: billing.NewWalletService(&stubWallet{}),
+			SessionCtl: ctl, Tasks: tasks,
+		})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux, itJWTSecret)
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+itRoleToken(t, "noc_engineer", false))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, route := range []struct{ path, body string }{
+		{"/api/v1/sessions/81200075/disconnect", ""},
+		{"/api/v1/sessions/81200075/fup-override", `{"action":"apply"}`},
+	} {
+		ctl := &stubSessionCtl{subscriberID: 2, nasIP: "10.0.0.2"}
+		tasks := &stubTaskEnqueuer{}
+		if rec := serve(ctl, tasks, route.path+"?nas_ip=10.0.0.2", route.body); rec.Code != http.StatusAccepted {
+			t.Errorf("%s naming the NAS: %d %s", route.path, rec.Code, rec.Body.String())
+		}
+		if len(ctl.gotNAS) != 1 || ctl.gotNAS[0] != "10.0.0.2" {
+			t.Errorf("%s looked the session up on %v; want the NAS named", route.path, ctl.gotNAS)
+		}
+
+		ambiguous := &stubSessionCtl{resolveErr: fmt.Errorf("db: two NASes: %w", api.ErrSessionAmbiguous)}
+		tasks = &stubTaskEnqueuer{}
+		rec := serve(ambiguous, tasks, route.path, route.body)
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "ERR_SESSION_AMBIGUOUS") {
+			t.Errorf("%s, an id two NASes hold: %d %s; want 409 ERR_SESSION_AMBIGUOUS", route.path, rec.Code, rec.Body.String())
+		}
+		if len(tasks.snapshot()) != 0 || len(ambiguous.snapshot()) != 0 {
+			t.Errorf("%s acted on an ambiguous session", route.path)
+		}
+
+		if rec := serve(&stubSessionCtl{}, &stubTaskEnqueuer{}, route.path+"?nas_ip=router-1", route.body); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s with nas_ip that is not an address: %d", route.path, rec.Code)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/maaransoft/isp-bss-oss/internal/db"
 	"github.com/maaransoft/isp-bss-oss/internal/notifications"
+	"github.com/maaransoft/isp-bss-oss/internal/radius"
 )
 
 const (
@@ -281,7 +282,7 @@ func TestFR_AAA_003_FUPStore_SessionLifecycle(t *testing.T) {
 		t.Fatalf("want 1 open session, got %d", n)
 	}
 
-	matched, err := store.UpdateSessionOctets(ctx, "live-1", 1_000_000, 2_000_000)
+	matched, err := store.UpdateSessionOctets(ctx, radius.SessionRef{NASIP: "10.10.0.9", SessionID: "live-1"}, 1_000_000, 2_000_000)
 	if err != nil {
 		t.Fatalf("UpdateSessionOctets: %v", err)
 	}
@@ -293,7 +294,7 @@ func TestFR_AAA_003_FUPStore_SessionLifecycle(t *testing.T) {
 		t.Errorf("usage: want 3000000, got %d", used)
 	}
 
-	stopped, err := store.StopSession(ctx, "live-1", 5_000_000, 6_000_000, "User-Request")
+	stopped, err := store.StopSession(ctx, radius.SessionRef{NASIP: "10.10.0.9", SessionID: "live-1"}, 5_000_000, 6_000_000, "User-Request")
 	if err != nil {
 		t.Fatalf("StopSession: %v", err)
 	}

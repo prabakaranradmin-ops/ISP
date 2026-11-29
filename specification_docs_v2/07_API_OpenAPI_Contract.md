@@ -279,20 +279,44 @@ paths:
       description: >
         Enqueues an Asynq PoD task with retry logic.
         Required role: noc_engineer.
+        An Acct-Session-Id is only unique per NAS (and MikroTik's is reported
+        not to be even that across reboots), so nas_ip names the NAS the
+        session is on. Without it, an id open on more than one NAS is a 409
+        rather than a guess.
       parameters:
         - name: session_id
           in: path
           required: true
           schema:
             type: string
+        - name: nas_ip
+          in: query
+          required: false
+          description: The NAS the session is on
+          schema:
+            type: string
+            format: ip
       responses:
         '202':
           description: PoD task enqueued; result is asynchronous
+        '400':
+          description: nas_ip is not an IP address
+        '404':
+          description: ERR_SESSION_NOT_FOUND — no open session with that id (on that NAS)
+        '409':
+          description: ERR_SESSION_AMBIGUOUS — more than one NAS has the id open; name one with nas_ip
 
   /api/v1/sessions/{session_id}/fup-override:
     post:
       summary: Manually apply or remove FUP throttle on an active session
-      description: "Required role: noc_engineer"
+      description: "Required role: noc_engineer. Takes the same optional nas_ip, with the same 400 and 409, as /disconnect."
+      parameters:
+        - name: nas_ip
+          in: query
+          required: false
+          schema:
+            type: string
+            format: ip
       requestBody:
         content:
           application/json:

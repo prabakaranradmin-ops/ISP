@@ -296,7 +296,7 @@ func TestFR_AAA_003_RetransmittedStartDoesNotDoubleCount(t *testing.T) {
 	// Once closed, the same session id may legitimately start again: a
 	// subscriber who reconnects gets a fresh session, and refusing it would
 	// lose the new one's usage entirely.
-	if _, err := store.StopSession(ctx, "dup-sess", 10, 20, "User-Request"); err != nil {
+	if _, err := store.StopSession(ctx, ispradius.SessionRef{NASIP: "198.51.100.4", SessionID: "dup-sess"}, 10, 20, "User-Request"); err != nil {
 		t.Fatalf("StopSession: %v", err)
 	}
 	if err := store.StartSession(ctx, 1, "dup-sess", "198.51.100.4", "100.64.7.9", ""); err != nil {
@@ -321,7 +321,7 @@ func TestFR_AAA_003_UnmatchedRecordsReportHonestly(t *testing.T) {
 
 	store := database.FUP()
 
-	matched, err := store.UpdateSessionOctets(ctx, "never-started", 1, 2)
+	matched, err := store.UpdateSessionOctets(ctx, ispradius.SessionRef{NASIP: "198.51.100.4", SessionID: "never-started"}, 1, 2)
 	if err != nil {
 		t.Fatalf("UpdateSessionOctets: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestFR_AAA_003_UnmatchedRecordsReportHonestly(t *testing.T) {
 		t.Error("an interim update for an unknown session must report no match")
 	}
 
-	stopped, err := store.StopSession(ctx, "never-started", 1, 2, "User-Request")
+	stopped, err := store.StopSession(ctx, ispradius.SessionRef{NASIP: "198.51.100.4", SessionID: "never-started"}, 1, 2, "User-Request")
 	if err != nil {
 		t.Fatalf("StopSession: %v", err)
 	}

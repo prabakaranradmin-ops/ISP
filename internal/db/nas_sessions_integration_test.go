@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/maaransoft/isp-bss-oss/internal/radius"
 )
 
 // Every open session a subscriber holds, for the CoA and disconnect handlers
@@ -41,7 +43,7 @@ func TestFR_BIL_004_EveryOpenSessionIsListedNewestFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.StopSession(ctx, "yesterday", 100, 100, "User-Request"); err != nil {
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.1", SessionID: "yesterday"}, 100, 100, "User-Request"); err != nil {
 		t.Fatal(err)
 	}
 

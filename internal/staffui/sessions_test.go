@@ -17,11 +17,12 @@ import (
 type fakeDisconnector struct {
 	err      error
 	gotID    string
+	gotNAS   string
 	gotActor string
 }
 
-func (f *fakeDisconnector) RequestDisconnect(ctx context.Context, sessionID string) (int, error) {
-	f.gotID = sessionID
+func (f *fakeDisconnector) RequestDisconnect(ctx context.Context, sessionID, nasIP string) (int, error) {
+	f.gotID, f.gotNAS = sessionID, nasIP
 	f.gotActor = middleware.SubjectFromContext(ctx)
 	return 1, f.err
 }
@@ -124,6 +125,10 @@ func TestSessionsScreen(t *testing.T) {
 			if got := strings.Contains(body, ">Disconnect<"); got != wantButton {
 				t.Errorf("%s: Disconnect button shown=%v, want %v", role, got, wantButton)
 			}
+			// The form names the row's router as well as its session.
+			if wantButton && !strings.Contains(body, `name="nas_ip" value="10.10.0.1"`) {
+				t.Errorf("%s: the Disconnect form does not carry the router", role)
+			}
 		}
 	})
 
@@ -182,9 +187,12 @@ func TestDisconnectSessionForm(t *testing.T) {
 	t.Run("NOC disconnect is sent, attributed, and confirmed", func(t *testing.T) {
 		fd := &fakeDisconnector{}
 		h := &Handler{console: &fakeConsole{}, disconnector: fd}
-		w := runSessions(h, "noc_engineer", "POST", "/staff/sessions/s-1/disconnect", form)
-		if w.Code != 200 || fd.gotID != "s-1" {
-			t.Fatalf("want 200 and session s-1 sent, got %d %q", w.Code, fd.gotID)
+		w := runSessions(h, "noc_engineer", "POST", "/staff/sessions/s-1/disconnect",
+			url.Values{"username": {"test_user"}, "nas_ip": {" 10.10.0.1 "}})
+		// The router the row named comes with it: another router may have a
+		// session with the same id.
+		if w.Code != 200 || fd.gotID != "s-1" || fd.gotNAS != "10.10.0.1" {
+			t.Fatalf("want 200 and session s-1 on 10.10.0.1 sent, got %d %q on %q", w.Code, fd.gotID, fd.gotNAS)
 		}
 		if fd.gotActor != "noc_engineer_user" {
 			t.Errorf("the audit entry must name the operator, got actor %q", fd.gotActor)
@@ -201,6 +209,7 @@ func TestDisconnectSessionForm(t *testing.T) {
 		"already ended": {fmt.Errorf("%w: gone", api.ErrSessionNotFound), "already ended"},
 		"not wired":     {api.ErrSessionControlUnavailable, "not configured"},
 		"queue down":    {errors.New("enqueue failed"), "Could not send the disconnect"},
+		"ambiguous":     {fmt.Errorf("db: two: %w", api.ErrSessionAmbiguous), "More than one router has a session with that id"},
 	} {
 		t.Run("error: "+name, func(t *testing.T) {
 			h := &Handler{console: &fakeConsole{}, disconnector: &fakeDisconnector{err: tc.err}}

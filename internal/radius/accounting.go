@@ -59,13 +59,36 @@ type NASRestartCloser interface {
 }
 
 // AccountingStore persists the session lifecycle. Satisfied by *db.FUPStore.
+//
+// A session is named by its NAS and its Acct-Session-Id together. The id
+// alone names nothing: RFC 2866 asks only that it match a session's Start
+// to its Stop, MikroTik's is reported to restart after a reboot and to
+// coincide between routers, and FreeRADIUS hashes the NAS into its own key
+// for the same reason. Keyed on the id alone, a second NAS's session with
+// the same id was never recorded, its usage was added to the first's
+// subscriber, and its Stop closed their session.
 type AccountingStore interface {
-	// OpenSession must be idempotent on the session id: a NAS retransmits an
-	// unacknowledged Start, and a duplicate open row would be double-counted by
-	// the FUP scanner's SUM over open sessions.
+	// OpenSession must be idempotent on the NAS and session id: a NAS
+	// retransmits an unacknowledged Start, and a duplicate open row would be
+	// double-counted by the FUP scanner's SUM over open sessions.
 	OpenSession(ctx context.Context, s SessionStart) error
-	UpdateSessionOctets(ctx context.Context, sessionID string, inputOctets, outputOctets int64) (bool, error)
-	StopSession(ctx context.Context, sessionID string, inputOctets, outputOctets int64, cause string) (bool, error)
+	UpdateSessionOctets(ctx context.Context, ref SessionRef, inputOctets, outputOctets int64) (bool, error)
+	StopSession(ctx context.Context, ref SessionRef, inputOctets, outputOctets int64, cause string) (bool, error)
+}
+
+// SessionRef names the session an Interim-Update or Stop is about.
+//
+// The NAS and the session id are the key. Username is the fallback for a
+// NAS that names itself differently in different records (no
+// NAS-IP-Address, and a source address that changed mid-session): when the
+// NAS has no open row with the id, the record's own subscriber's open row
+// with it is taken, and nobody else's, so a coinciding id on another NAS
+// can still never be reached. A MAB session's User-Name is a MAC, which
+// names no subscriber, so those match on the NAS alone.
+type SessionRef struct {
+	NASIP     string
+	SessionID string
+	Username  string
 }
 
 // SessionStart is what an Accounting-Start records about a session.
@@ -165,16 +188,19 @@ func (d *RadiusDaemon) handleAccounting(ctx context.Context, w radius.ResponseWr
 	}
 
 	// Deduplication keyed on what actually identifies a retransmit: the same
-	// session, the same record type, the same counters. The previous key used
-	// NAS-Identifier — a per-device string, not a per-session one — so two
-	// subscribers on one NAS could suppress each other's records.
+	// session on the same NAS, the same record type, the same counters. The
+	// previous key used NAS-Identifier — a per-device string, not a
+	// per-session one — so two subscribers on one NAS could suppress each
+	// other's records; and without the NAS, two NASes issuing one session id
+	// could too, every Start carrying the same zero counters.
 	//
 	// Checked before the store, because a retransmit is a property of the packet
 	// stream rather than of what happens to be persisting it: keeping the order
 	// the other way made the dedup counter silently depend on whether a store
 	// was configured.
+	nasIP := accountingNASIP(r)
 	inputOctets, outputOctets := acctOctets(r.Packet)
-	dedupKey := "acct_dedup:" + sessionID + ":" + status + ":" +
+	dedupKey := "acct_dedup:" + nasIP + ":" + sessionID + ":" + status + ":" +
 		strconv.FormatInt(inputOctets, 10) + ":" + strconv.FormatInt(outputOctets, 10)
 	if d.acctDedup != nil {
 		if isNew := d.acctDedup.TrySet(dedupKey, struct{}{}, 30*time.Second); !isNew {
@@ -195,13 +221,14 @@ func (d *RadiusDaemon) handleAccounting(ctx context.Context, w radius.ResponseWr
 		return
 	}
 
+	ref := SessionRef{NASIP: nasIP, SessionID: sessionID, Username: rfc2865.UserName_GetString(r.Packet)}
 	switch statusType {
 	case rfc2866.AcctStatusType_Value_Start:
 		d.acctStart(ctx, r, sessionID, status)
 	case rfc2866.AcctStatusType_Value_InterimUpdate:
-		d.acctUpdate(ctx, sessionID, status, inputOctets, outputOctets)
+		d.acctUpdate(ctx, ref, status, inputOctets, outputOctets)
 	case rfc2866.AcctStatusType_Value_Stop:
-		d.acctStop(ctx, r, sessionID, status, inputOctets, outputOctets)
+		d.acctStop(ctx, r, ref, status, inputOctets, outputOctets)
 	default:
 		radiusAcctProcessed.WithLabelValues(status, "ignored").Inc()
 	}
@@ -319,8 +346,9 @@ func (d *RadiusDaemon) acctStart(ctx context.Context, r *radius.Request, session
 	}
 }
 
-func (d *RadiusDaemon) acctUpdate(ctx context.Context, sessionID, status string, in, out int64) {
-	matched, err := d.acctDB.UpdateSessionOctets(ctx, sessionID, in, out)
+func (d *RadiusDaemon) acctUpdate(ctx context.Context, ref SessionRef, status string, in, out int64) {
+	sessionID := ref.SessionID
+	matched, err := d.acctDB.UpdateSessionOctets(ctx, ref, in, out)
 	if err != nil {
 		radiusAcctProcessed.WithLabelValues(status, "error").Inc()
 		log.Error().Err(err).Str("session_id", sessionID).Msg("radius: interim update persist failed")
@@ -334,14 +362,15 @@ func (d *RadiusDaemon) acctUpdate(ctx context.Context, sessionID, status string,
 	radiusAcctProcessed.WithLabelValues(status, "persisted").Inc()
 
 	if d.liveSessions != nil {
-		if err := d.liveSessions.UpdateOctets(ctx, sessionID, in, out); err != nil {
+		if err := d.liveSessions.UpdateOctets(ctx, ref, in, out); err != nil {
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session update failed")
 		}
 	}
 }
 
-func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, sessionID, status string, in, out int64) {
-	matched, err := d.acctDB.StopSession(ctx, sessionID, in, out, terminateCause(r.Packet))
+func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, ref SessionRef, status string, in, out int64) {
+	sessionID := ref.SessionID
+	matched, err := d.acctDB.StopSession(ctx, ref, in, out, terminateCause(r.Packet))
 	if err != nil {
 		radiusAcctProcessed.WithLabelValues(status, "error").Inc()
 		log.Error().Err(err).Str("session_id", sessionID).Msg("radius: accounting stop persist failed")
@@ -355,7 +384,7 @@ func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, sessionI
 	radiusAcctProcessed.WithLabelValues(status, "persisted").Inc()
 
 	if d.liveSessions != nil {
-		if err := d.liveSessions.DeleteBySessionID(ctx, sessionID); err != nil {
+		if err := d.liveSessions.DeleteBySessionID(ctx, ref); err != nil {
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session cleanup failed")
 		}
 	}

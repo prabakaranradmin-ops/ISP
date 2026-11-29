@@ -16,8 +16,12 @@ import (
 // SessionDisconnector ends a live session. Satisfied by *api.Handler, the
 // same instance behind SubscriberCreator/BulkActions, so a disconnect from
 // the console runs the API's own PoD and audit path rather than a copy.
+//
+// nasIP is the router the row on screen names. A session id is not unique
+// across routers, so without it the disconnect could reach another router's
+// session of the same id, someone else's.
 type SessionDisconnector interface {
-	RequestDisconnect(ctx context.Context, sessionID string) (int, error)
+	RequestDisconnect(ctx context.Context, sessionID, nasIP string) (int, error)
 }
 
 // maxCompletedRange caps the completed-sessions window. History is
@@ -183,10 +187,11 @@ func (h *Handler) DisconnectSessionForm(w http.ResponseWriter, r *http.Request) 
 	}
 	sessionID := r.PathValue("session_id")
 	username := r.PostFormValue("username")
+	nasIP := strings.TrimSpace(r.PostFormValue("nas_ip"))
 
 	// WithSubject so the audit line names this operator, not a service.
 	ctx := middleware.WithSubject(r.Context(), s.Username)
-	_, err := h.disconnector.RequestDisconnect(ctx, sessionID)
+	_, err := h.disconnector.RequestDisconnect(ctx, sessionID, nasIP)
 	who := username
 	if who == "" {
 		who = "session " + sessionID
@@ -194,6 +199,8 @@ func (h *Handler) DisconnectSessionForm(w http.ResponseWriter, r *http.Request) 
 	switch {
 	case errors.Is(err, api.ErrSessionNotFound):
 		h.renderSessions(w, r, s, "", "That session has already ended, so there was nothing to disconnect.")
+	case errors.Is(err, api.ErrSessionAmbiguous):
+		h.renderSessions(w, r, s, "", "More than one router has a session with that id, and the request did not say which. Reload the page and try again from its row.")
 	case errors.Is(err, api.ErrSessionControlUnavailable):
 		h.renderSessions(w, r, s, "", "Disconnecting sessions is not configured on this deployment.")
 	case err != nil:

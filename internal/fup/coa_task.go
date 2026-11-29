@@ -75,7 +75,9 @@ const maxSessionsPerControl = 16
 // own line. The NAS answering "no such session" is the authoritative word
 // that it is over.
 type GoneSessionCloser interface {
-	CloseGoneSession(ctx context.Context, sessionID string) error
+	// CloseGoneSession closes that NAS's row only: the session id is not
+	// unique across NASes, and another may have a live session with it.
+	CloseGoneSession(ctx context.Context, nasIP, sessionID string) error
 }
 
 // closeIfGone closes the row for a session the NAS reported gone.
@@ -87,7 +89,7 @@ func closeIfGone(ctx context.Context, db any, s NASSession, err error) {
 	if !ok {
 		return
 	}
-	if cerr := closer.CloseGoneSession(ctx, s.SessionID); cerr != nil {
+	if cerr := closer.CloseGoneSession(ctx, s.NasIP, s.SessionID); cerr != nil {
 		log.Warn().Err(cerr).Str("session_id", s.SessionID).Msg("fup: could not close a session the NAS reports gone")
 	}
 }
@@ -135,7 +137,7 @@ func subscriberSessions(ctx context.Context, db CoAQuerier, subscriberID int) ([
 // LiveSessionRateWriter updates the cached rate a live session's portal
 // panel reports. Satisfied by *cache.SessionStore.
 type LiveSessionRateWriter interface {
-	UpdateSpeedProfile(ctx context.Context, sessionID, rateLimit string) error
+	UpdateSpeedProfile(ctx context.Context, nasIP, sessionID, rateLimit string) error
 }
 
 // CoAHandler processes CoA send tasks with exponential backoff via queue retry.
@@ -245,7 +247,7 @@ func (h *CoAHandler) sendTo(ctx context.Context, s NASSession, rateLimit string,
 	// above. A failure here must not turn a successful CoA into a retried
 	// task — that would re-send an already-applied rate change.
 	if h.liveSessions != nil {
-		if err := h.liveSessions.UpdateSpeedProfile(ctx, s.SessionID, rateLimit); err != nil {
+		if err := h.liveSessions.UpdateSpeedProfile(ctx, s.NasIP, s.SessionID, rateLimit); err != nil {
 			log.Warn().Err(err).Str("session_id", s.SessionID).Msg("coa: live session rate refresh failed")
 		}
 	}

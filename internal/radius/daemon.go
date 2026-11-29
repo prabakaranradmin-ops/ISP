@@ -302,8 +302,9 @@ func (d *RadiusDaemon) SetNASResolver(r *nas.Resolver) {
 // so radius importing cache back would cycle.
 type LiveSessionWriter interface {
 	Put(ctx context.Context, sess LiveSession) error
-	UpdateOctets(ctx context.Context, sessionID string, inputOctets, outputOctets int64) error
-	DeleteBySessionID(ctx context.Context, sessionID string) error
+	// Matched as AccountingStore matches; see SessionRef.
+	UpdateOctets(ctx context.Context, ref SessionRef, inputOctets, outputOctets int64) error
+	DeleteBySessionID(ctx context.Context, ref SessionRef) error
 }
 
 // LiveSession is what the daemon knows about a session at Accounting-Start,

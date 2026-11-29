@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,7 +34,10 @@ type SessionReader interface {
 // address that own it, and flips FUP throttle state. Satisfied by
 // *db.FUPStore.
 type SessionController interface {
-	ResolveSessionSubscriber(ctx context.Context, sessionID string) (subscriberID int, nasIP string, err error)
+	// ResolveSessionSubscriber takes the NAS as well when the caller knows it
+	// (onNAS), since two NASes can issue one session id; with "" it reports
+	// ErrSessionAmbiguous when more than one has the id open.
+	ResolveSessionSubscriber(ctx context.Context, sessionID, onNAS string) (subscriberID int, nasIP string, err error)
 	SetFUPActive(ctx context.Context, subscriberID int, active bool) error
 	// SetSpeedOverride and ClearSpeedOverride back the owner's temporary
 	// speed override (distinct from FUP: a manual, time-boxed rate change
@@ -78,6 +82,10 @@ func (h *Handler) GetActiveSession(w http.ResponseWriter, r *http.Request) {
 var (
 	ErrSessionControlUnavailable = errors.New("api: session control not configured")
 	ErrSessionNotFound           = errors.New("api: no active session with that id")
+	// ErrSessionAmbiguous: more than one NAS has a session open with the id
+	// and the caller did not say which. Acct-Session-Id is only unique per
+	// NAS, and not always that (see radius.AccountingStore).
+	ErrSessionAmbiguous = errors.New("api: more than one router has a session with that id")
 )
 
 // RequestDisconnect enqueues a PoD (Disconnect-Request) for a live session and
@@ -85,14 +93,22 @@ var (
 // with backoff, so this returns once the task is queued, not once the NAS has
 // answered. It returns the subscriber the session belonged to.
 //
+// nasIP names the NAS the session is on, when the caller knows it; "" lets
+// the session id alone find it, which is refused (ErrSessionAmbiguous) when
+// more than one NAS has the id open. Taking either used to send the
+// disconnect to whichever came first, ending another subscriber's session.
+//
 // Shared by the API route and the operations console, the same way the
 // console delegates password resets and bulk actions here: one code path, one
 // audit line, whichever screen the disconnect came from.
-func (h *Handler) RequestDisconnect(ctx context.Context, sessionID string) (int, error) {
+func (h *Handler) RequestDisconnect(ctx context.Context, sessionID, nasIP string) (int, error) {
 	if h.sessionCtl == nil || h.tasks == nil {
 		return 0, ErrSessionControlUnavailable
 	}
-	subscriberID, nasIP, err := h.sessionCtl.ResolveSessionSubscriber(ctx, sessionID)
+	subscriberID, nasIP, err := h.sessionCtl.ResolveSessionSubscriber(ctx, sessionID, nasIP)
+	if errors.Is(err, ErrSessionAmbiguous) {
+		return 0, err
+	}
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrSessionNotFound, err)
 	}
@@ -117,7 +133,29 @@ func (h *Handler) RequestDisconnect(ctx context.Context, sessionID string) (int,
 	return subscriberID, nil
 }
 
-// DisconnectSession handles POST /api/v1/sessions/{session_id}/disconnect.
+// sessionNAS reads the optional nas_ip query parameter naming the NAS a
+// session is on, writing a 400 and reporting false when it is not an IP.
+func sessionNAS(w http.ResponseWriter, r *http.Request) (string, bool) {
+	raw := strings.TrimSpace(r.URL.Query().Get("nas_ip"))
+	if raw == "" {
+		return "", true
+	}
+	ip := net.ParseIP(raw)
+	if ip == nil {
+		writeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "nas_ip must be an IP address")
+		return "", false
+	}
+	return ip.String(), true
+}
+
+// writeSessionAmbiguous is the 409 for a session id open on several NASes.
+func writeSessionAmbiguous(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "ERR_SESSION_AMBIGUOUS",
+		"more than one router has a session with that id; name the router with ?nas_ip=")
+}
+
+// DisconnectSession handles POST /api/v1/sessions/{session_id}/disconnect,
+// with an optional ?nas_ip= naming the NAS the session is on.
 // Returns 202 rather than waiting for the NAS round trip; see
 // RequestDisconnect.
 //
@@ -128,10 +166,16 @@ func (h *Handler) DisconnectSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "session_id is required")
 		return
 	}
-	_, err := h.RequestDisconnect(r.Context(), sessionID)
+	nasIP, ok := sessionNAS(w, r)
+	if !ok {
+		return
+	}
+	_, err := h.RequestDisconnect(r.Context(), sessionID, nasIP)
 	switch {
 	case errors.Is(err, ErrSessionControlUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "ERR_UNAVAILABLE", "session control not configured")
+	case errors.Is(err, ErrSessionAmbiguous):
+		writeSessionAmbiguous(w)
 	case errors.Is(err, ErrSessionNotFound):
 		writeError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "no active session with that id")
 	case err != nil:
@@ -146,7 +190,8 @@ type fupOverrideRequest struct {
 	Action string `json:"action"` // "apply" | "remove"
 }
 
-// FUPOverride handles POST /api/v1/sessions/{session_id}/fup-override.
+// FUPOverride handles POST /api/v1/sessions/{session_id}/fup-override, with
+// the same optional ?nas_ip= as DisconnectSession.
 // Sets fup_active directly, then enqueues the same CoA task the scanner would:
 // GetSubscriberNASSession picks the throttled or full rate based on that flag,
 // so one code path drives both automatic and manual throttling.
@@ -162,6 +207,10 @@ func (h *Handler) FUPOverride(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "ERR_UNAVAILABLE", "session control not configured")
 		return
 	}
+	onNAS, ok := sessionNAS(w, r)
+	if !ok {
+		return
+	}
 
 	var req fupOverrideRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -173,7 +222,13 @@ func (h *Handler) FUPOverride(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subscriberID, nasIP, err := h.sessionCtl.ResolveSessionSubscriber(r.Context(), sessionID)
+	// Resolving the wrong NAS's session here would throttle or release the
+	// wrong subscriber, whose fup_active is what gets set.
+	subscriberID, nasIP, err := h.sessionCtl.ResolveSessionSubscriber(r.Context(), sessionID, onNAS)
+	if errors.Is(err, ErrSessionAmbiguous) {
+		writeSessionAmbiguous(w)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusNotFound, "ERR_SESSION_NOT_FOUND", "no active session with that id")
 		return

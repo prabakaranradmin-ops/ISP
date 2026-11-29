@@ -416,9 +416,10 @@ func TestFR_AAA_003_Dedup_DuplicateInterimSkipped(t *testing.T) {
 	if len(keys) != 1 {
 		t.Fatalf("want exactly 1 dedup key, got %d: %v", len(keys), keys)
 	}
-	// Session, record type, and both counters: everything that distinguishes a
-	// genuine record from a retransmission of the same one.
-	wantKey := "acct_dedup:" + sessionID + ":interim:1234567890:0"
+	// NAS, session, record type, and both counters: everything that
+	// distinguishes a genuine record from a retransmission of the same one.
+	// The NAS because two can issue one session id (SessionRef).
+	wantKey := "acct_dedup:203.0.113.9:" + sessionID + ":interim:1234567890:0"
 	if keys[0] != wantKey {
 		t.Errorf("dedup key: want %q, got %q", wantKey, keys[0])
 	}

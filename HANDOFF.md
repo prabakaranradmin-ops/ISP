@@ -353,6 +353,29 @@ is cheaper to decide before the console grows past 53 templates than after.
   `$(link-login-only)` so the router authenticates immediately — is the
   smoother path and is not built. Also note the walled garden must allow the
   portal host, or a client cannot reach the sign-in page at all.
+- **A session is its router and its session id together (2026-11-29).**
+  Everything matched accounting on Acct-Session-Id alone, which is only
+  unique per router, and MikroTik's is reported (forum, RouterOS 6.x era)
+  to coincide between routers and to restart after a reboot. A second
+  router issuing an id already open here had its session dropped as a
+  "retransmit"; its usage then landed on the first router's subscriber and
+  its Stop closed that subscriber's session. Shown against a real database
+  before the fix. Now:
+  - Starts, interim updates, Stops, the live-session cache and "no such
+    session" closes all match on router and id. A router that names itself
+    differently from record to record (no NAS-IP-Address, and a source
+    address that changes) still reaches its session: when the router named
+    has no open row with the id, the record's own subscriber's row is
+    taken, by User-Name, and never another subscriber's;
+  - a router reissuing an id still open here for another subscriber or
+    device closes the old row (`terminate_cause = 'session-id-reused'`);
+  - the console's Disconnect sends the row's router; the API takes an
+    optional `?nas_ip=` on `/sessions/{id}/disconnect` and
+    `/fup-override`, and answers 409 `ERR_SESSION_AMBIGUOUS` rather than
+    guess when an id is open on more than one router.
+  If `radius_acct_unmatched_total` climbs after deploying this, look first
+  at a hotspot (MAB) router whose address varies: a MAB record's User-Name
+  is a MAC, so those sessions have no fallback.
 - **Live sessions are no longer closed by the hourly sweep (2026-11-29).**
   `CloseSupersededSessions` closed a subscriber's open row whenever they had
   a newer session on the same router. That closed the home router's live

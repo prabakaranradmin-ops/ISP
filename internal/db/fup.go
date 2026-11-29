@@ -344,12 +344,13 @@ func (s *FUPStore) ListOverConnectionLimit(ctx context.Context) ([]radius.OverLi
 // Error-Cause 503). See fup.GoneSessionCloser for why that matters. The
 // terminate cause says how it was closed, so nobody mistakes it for an
 // Accounting-Stop. Only an open row: one an Accounting-Stop already closed
-// keeps the time and cause the NAS reported.
-func (s *FUPStore) CloseGoneSession(ctx context.Context, sessionID string) error {
+// keeps the time and cause the NAS reported. Only that NAS's row: another
+// NAS may have a live session with the same id.
+func (s *FUPStore) CloseGoneSession(ctx context.Context, nasIP, sessionID string) error {
 	if _, err := s.pool.Exec(ctx, `
 		UPDATE subscriber_session_history
 		   SET stop_time = NOW(), terminate_cause = 'nas-reports-no-session'
-		 WHERE session_id = $1 AND stop_time IS NULL`, sessionID); err != nil {
+		 WHERE session_id = $1 AND nas_ip_address = $2::inet AND stop_time IS NULL`, sessionID, nasIP); err != nil {
 		return fmt.Errorf("db: close gone session %s: %w", sessionID, err)
 	}
 	return nil
@@ -401,7 +402,7 @@ func (s *FUPStore) ListSubscriberNASSessions(ctx context.Context, subscriberID i
 
 // StartSession records a new RADIUS session at Accounting-Start.
 //
-// Idempotent on session_id: a NAS retransmits an Accounting-Start it never saw
+// Idempotent on the NAS and session_id: a NAS retransmits an Accounting-Start it never saw
 // acknowledged, and a second open row for one session would be counted twice by
 // the FUP scanner, which sums octets across every open session a subscriber
 // has. That would throttle a subscriber at half their real quota.
@@ -427,21 +428,45 @@ func (s *FUPStore) StartSession(ctx context.Context, subscriberID int, sessionID
 // OpenSession is StartSession with the device behind the session
 // (radius.SessionStart): its MAC, and whether it authenticated by MAC
 // (migration 077). The radius daemon calls this one.
+//
+// A Start is a retransmit, and records nothing, when the same NAS already
+// has the session id open for the same subscriber and device. It used to be
+// one whenever any NAS had the id open, so a second NAS issuing the same id
+// opened no row at all (radius.AccountingStore says why ids coincide).
+//
+// The same NAS reissuing an id that is still open here for someone else, or
+// from another device, cannot be a retransmit: the old session ended
+// without a Stop (MikroTik restarts its ids after a reboot), and the NAS has
+// given the id to a new one. The old row is closed as of now, the latest it
+// can have been alive, so the new one's updates and Stop find their own row.
 func (s *FUPStore) OpenSession(ctx context.Context, in radius.SessionStart) error {
+	// Every parameter is cast where it is used: several appear both in the
+	// SELECT list, where nothing constrains their type, and in comparisons
+	// against typed columns, and PostgreSQL refuses a parameter it deduces
+	// two types for (SQLSTATE 42P08).
+	//
+	// The INSERT's NOT EXISTS reads the snapshot from before the CTE's
+	// UPDATE, so it must not count the reused row: it matches only a row
+	// that is this same session.
 	const q = `
+		WITH reused AS (
+			UPDATE subscriber_session_history
+			   SET stop_time = NOW(), terminate_cause = 'session-id-reused'
+			 WHERE session_id = $2::varchar AND nas_ip_address = $3::inet AND stop_time IS NULL
+			   AND (subscriber_id <> $1::int
+			        OR device_mac IS DISTINCT FROM NULLIF($6::varchar,''))
+		)
 		INSERT INTO subscriber_session_history (
 			subscriber_id, session_id, nas_ip_address, assigned_ipv4,
 			assigned_ipv6_prefix, start_time, device_mac, mab
 		)
-		-- $2 is cast explicitly because it appears both in the SELECT list, where
-		-- nothing constrains its type, and in the comparison below against a
-		-- VARCHAR column. Without the cast PostgreSQL deduces two different types
-		-- for one parameter and rejects the statement (SQLSTATE 42P08).
-		SELECT $1, $2::varchar, $3::inet, NULLIF($4,'')::inet, NULLIF($5,'')::cidr, NOW(),
-		       NULLIF($6,''), $7
+		SELECT $1::int, $2::varchar, $3::inet, NULLIF($4,'')::inet, NULLIF($5,'')::cidr, NOW(),
+		       NULLIF($6::varchar,''), $7::bool
 		WHERE NOT EXISTS (
 			SELECT 1 FROM subscriber_session_history
-			 WHERE session_id = $2::varchar AND stop_time IS NULL
+			 WHERE session_id = $2::varchar AND nas_ip_address = $3::inet AND stop_time IS NULL
+			   AND subscriber_id = $1::int
+			   AND device_mac IS NOT DISTINCT FROM NULLIF($6::varchar,'')
 		)`
 
 	if _, err := s.pool.Exec(ctx, q, in.SubscriberID, in.SessionID, in.NASIP, in.AssignedIP,
@@ -544,34 +569,49 @@ func (s *FUPStore) CloseSupersededSessions(ctx context.Context) (int64, error) {
 // authorised. The caller counts those rather than failing the NAS, but it has
 // to be able to tell — silently affecting zero rows is how usage goes missing
 // without anyone noticing.
-func (s *FUPStore) UpdateSessionOctets(ctx context.Context, sessionID string, inputOctets, outputOctets int64) (bool, error) {
+//
+// Matched as radius.SessionRef describes: on the id alone, a second NAS's
+// session with the same id put its usage on the first's subscriber.
+func (s *FUPStore) UpdateSessionOctets(ctx context.Context, ref radius.SessionRef, inputOctets, outputOctets int64) (bool, error) {
 	const q = `
 		UPDATE subscriber_session_history
-		SET input_octets = $2, output_octets = $3
-		WHERE session_id = $1 AND stop_time IS NULL`
+		SET input_octets = $4, output_octets = $5
+		WHERE ` + openSessionRef
 
-	tag, err := s.pool.Exec(ctx, q, sessionID, inputOctets, outputOctets)
+	tag, err := s.pool.Exec(ctx, q, ref.SessionID, ref.NASIP, ref.Username, inputOctets, outputOctets)
 	if err != nil {
-		return false, fmt.Errorf("db: update session %s octets: %w", sessionID, err)
+		return false, fmt.Errorf("db: update session %s octets: %w", ref.SessionID, err)
 	}
 	return tag.RowsAffected() > 0, nil
 }
 
 // StopSession closes a session at Accounting-Stop, reporting whether an open
 // session was found. See UpdateSessionOctets for why a miss is reported rather
-// than raised.
-func (s *FUPStore) StopSession(ctx context.Context, sessionID string, inputOctets, outputOctets int64, cause string) (bool, error) {
+// than raised, and how the session is matched.
+func (s *FUPStore) StopSession(ctx context.Context, ref radius.SessionRef, inputOctets, outputOctets int64, cause string) (bool, error) {
 	const q = `
 		UPDATE subscriber_session_history
-		SET stop_time = NOW(), input_octets = $2, output_octets = $3, terminate_cause = NULLIF($4,'')
-		WHERE session_id = $1 AND stop_time IS NULL`
+		SET stop_time = NOW(), input_octets = $4, output_octets = $5, terminate_cause = NULLIF($6,'')
+		WHERE ` + openSessionRef
 
-	tag, err := s.pool.Exec(ctx, q, sessionID, inputOctets, outputOctets, cause)
+	tag, err := s.pool.Exec(ctx, q, ref.SessionID, ref.NASIP, ref.Username, inputOctets, outputOctets, cause)
 	if err != nil {
-		return false, fmt.Errorf("db: stop session %s: %w", sessionID, err)
+		return false, fmt.Errorf("db: stop session %s: %w", ref.SessionID, err)
 	}
 	return tag.RowsAffected() > 0, nil
 }
+
+// openSessionRef selects the open row a radius.SessionRef names, with $1 the
+// session id, $2 the NAS and $3 the record's User-Name: that NAS's row with
+// the id; or, when that NAS has none, the record's own subscriber's (a NAS
+// whose address differs from record to record). Never another subscriber's
+// row on another NAS, which is the session a coinciding id belongs to.
+const openSessionRef = `session_id = $1 AND stop_time IS NULL
+		  AND (nas_ip_address = $2::inet
+		       OR (NOT EXISTS (SELECT 1 FROM subscriber_session_history here
+		                        WHERE here.session_id = $1 AND here.stop_time IS NULL
+		                          AND here.nas_ip_address = $2::inet)
+		           AND subscriber_id IN (SELECT id FROM subscribers WHERE username = $3::text)))`
 
 // ── Admin session control (API-004) ─────────────────────────────────────────
 
@@ -581,21 +621,44 @@ func (s *FUPStore) StopSession(ctx context.Context, sessionID string, inputOctet
 //
 // Uses idx_session_lookup (migration 017): without it this sequential-scans
 // the current month's partition on every call.
-func (s *FUPStore) ResolveSessionSubscriber(ctx context.Context, sessionID string) (subscriberID int, nasIP string, err error) {
+//
+// onNAS names the NAS when the caller knows it, as the console does; "" takes
+// whichever NAS has the id open. Two NASes can (radius.AccountingStore), and
+// this used to take either: the disconnect then went to the other NAS, which
+// ended its own session of that id, someone else's. When the NAS is not named
+// and more than one has the id open, it reports api.ErrSessionAmbiguous
+// rather than choose.
+func (s *FUPStore) ResolveSessionSubscriber(ctx context.Context, sessionID, onNAS string) (subscriberID int, nasIP string, err error) {
 	const q = `
 		SELECT subscriber_id, host(nas_ip_address)
 		FROM subscriber_session_history
 		WHERE session_id = $1 AND stop_time IS NULL
-		LIMIT 1`
+		  AND (NULLIF($2::text,'') IS NULL OR nas_ip_address = NULLIF($2::text,'')::inet)
+		LIMIT 2`
 
-	err = s.pool.QueryRow(ctx, q, sessionID).Scan(&subscriberID, &nasIP)
-	if isNoRows(err) {
-		return 0, "", fmt.Errorf("db: session %q: %w", sessionID, ErrNotFound)
-	}
+	rows, err := s.pool.Query(ctx, q, sessionID, onNAS)
 	if err != nil {
 		return 0, "", fmt.Errorf("db: resolve session %q: %w", sessionID, err)
 	}
-	return subscriberID, nasIP, nil
+	defer rows.Close()
+	found := 0
+	for rows.Next() {
+		if err := rows.Scan(&subscriberID, &nasIP); err != nil {
+			return 0, "", fmt.Errorf("db: resolve session %q: %w", sessionID, err)
+		}
+		found++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, "", fmt.Errorf("db: resolve session %q: %w", sessionID, err)
+	}
+	switch found {
+	case 0:
+		return 0, "", fmt.Errorf("db: session %q: %w", sessionID, ErrNotFound)
+	case 1:
+		return subscriberID, nasIP, nil
+	default:
+		return 0, "", fmt.Errorf("db: session %q is open on more than one NAS: %w", sessionID, api.ErrSessionAmbiguous)
+	}
 }
 
 // ── LEA lookup (API-004, FR-OBS-003) ─────────────────────────────────────────

@@ -48,12 +48,16 @@ type acctRecorder struct {
 type acctStartCall = SessionStart
 
 type acctOctetCall struct {
+	NASIP     string
 	SessionID string
+	Username  string
 	In, Out   int64
 }
 
 type acctStopCall struct {
+	NASIP     string
 	SessionID string
+	Username  string
 	In, Out   int64
 	Cause     string
 }
@@ -68,23 +72,23 @@ func (s *acctRecorder) OpenSession(_ context.Context, in SessionStart) error {
 	return nil
 }
 
-func (s *acctRecorder) UpdateSessionOctets(_ context.Context, sessionID string, in, out int64) (bool, error) {
+func (s *acctRecorder) UpdateSessionOctets(_ context.Context, ref SessionRef, in, out int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return false, s.err
 	}
-	s.updates = append(s.updates, acctOctetCall{sessionID, in, out})
+	s.updates = append(s.updates, acctOctetCall{ref.NASIP, ref.SessionID, ref.Username, in, out})
 	return s.matched, nil
 }
 
-func (s *acctRecorder) StopSession(_ context.Context, sessionID string, in, out int64, cause string) (bool, error) {
+func (s *acctRecorder) StopSession(_ context.Context, ref SessionRef, in, out int64, cause string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
 		return false, s.err
 	}
-	s.stops = append(s.stops, acctStopCall{sessionID, in, out, cause})
+	s.stops = append(s.stops, acctStopCall{ref.NASIP, ref.SessionID, ref.Username, in, out, cause})
 	return s.matched, nil
 }
 
@@ -868,6 +872,42 @@ func TestFR_AAA_003_RetransmitIsDedupedPerSession(t *testing.T) {
 
 	if got := d.acctDedupSize(); got != 3 {
 		t.Errorf("want one dedup key per distinct record, got %d", got)
+	}
+}
+
+// TestFR_AAA_003_ASessionIsItsNASAndItsID — two NASes can issue one
+// Acct-Session-Id. Every record goes to the store with the NAS it came
+// from, and the second NAS's Start, which carries the same zero counters as
+// the first's, is not taken for a retransmit of it.
+func TestFR_AAA_003_ASessionIsItsNASAndItsID(t *testing.T) {
+	store := &acctRecorder{matched: true}
+	d := acctDaemon(t, store)
+	ctx := context.Background()
+	for _, nas := range []string{"10.10.0.1", "10.10.0.2"} {
+		for _, st := range []rfc2866.AcctStatusType{
+			rfc2866.AcctStatusType_Value_Start,
+			rfc2866.AcctStatusType_Value_InterimUpdate,
+			rfc2866.AcctStatusType_Value_Stop,
+		} {
+			d.handleAccounting(ctx, &acctWriter{}, acctRequest(t, acctOpts{
+				SessionID: "81200075", Username: "pppoe@isp", Status: st, NASIP: nas, InputOctets: 64,
+			}))
+		}
+	}
+	starts, updates, stops := store.snapshot()
+	if len(starts) != 2 || starts[0].NASIP != "10.10.0.1" || starts[1].NASIP != "10.10.0.2" {
+		t.Errorf("starts %+v; want one per NAS", starts)
+	}
+	if len(updates) != 2 || updates[0].NASIP != "10.10.0.1" || updates[1].NASIP != "10.10.0.2" {
+		t.Errorf("updates %+v; each must name its NAS", updates)
+	}
+	if len(stops) != 2 || stops[0].NASIP != "10.10.0.1" || stops[1].NASIP != "10.10.0.2" {
+		t.Errorf("stops %+v; each must name its NAS", stops)
+	}
+	// And the User-Name, the fallback for a NAS that names itself
+	// differently from one record to the next.
+	if len(updates) == 2 && len(stops) == 2 && (updates[1].Username != "pppoe@isp" || stops[1].Username != "pppoe@isp") {
+		t.Errorf("update %+v / stop %+v do not carry the User-Name", updates[1], stops[1])
 	}
 }
 

@@ -37,7 +37,7 @@ func TestFR_HSP_002_ADevicesLiveSessionsAreFoundByItsMAC(t *testing.T) {
 			t.Fatalf("open %s: %v", st.SessionID, err)
 		}
 	}
-	if _, err := s.StopSession(ctx, "phone-earlier", 0, 0, "User-Request"); err != nil {
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.5", SessionID: "phone-earlier"}, 0, 0, "User-Request"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -88,7 +88,7 @@ func TestFR_AAA_003_ASessionTheNASDisownsIsClosedInHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.StopSession(ctx, "ended", 10, 10, "User-Request"); err != nil {
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.1", SessionID: "ended"}, 10, 10, "User-Request"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx,
@@ -102,7 +102,7 @@ func TestFR_AAA_003_ASessionTheNASDisownsIsClosedInHistory(t *testing.T) {
 	}
 
 	for _, id := range []string{"stale", "ended", "never-existed"} {
-		if err := s.CloseGoneSession(ctx, id); err != nil {
+		if err := s.CloseGoneSession(ctx, "10.0.0.1", id); err != nil {
 			t.Fatalf("close %s: %v", id, err)
 		}
 	}

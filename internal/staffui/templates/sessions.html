@@ -50,6 +50,7 @@
           <form method="post" action="/staff/sessions/{{$c.SessionID}}/disconnect?tab=limits" data-confirm="Disconnect this connection of {{$sub.Username}}'s? Only this one drops; their others stay up.">
             <input type="hidden" name="csrf_token" value="{{$csrf}}">
             <input type="hidden" name="username" value="{{$sub.Username}}">
+            <input type="hidden" name="nas_ip" value="{{$c.NasIP}}">
             <button type="submit" class="btn-danger">Disconnect</button>
           </form>
         </td>
@@ -104,6 +105,7 @@
           <form method="post" action="/staff/sessions/{{.SessionID}}/disconnect" data-confirm="Disconnect {{.Username}}? Their router drops the connection and they will need to reconnect.">
             <input type="hidden" name="csrf_token" value="{{$csrf}}">
             <input type="hidden" name="username" value="{{.Username}}">
+            <input type="hidden" name="nas_ip" value="{{.NasIP}}">
             <button type="submit" class="btn-danger">Disconnect</button>
           </form>
         </td>

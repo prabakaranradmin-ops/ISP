@@ -38,10 +38,12 @@ type multiDB struct {
 	closed []string
 }
 
-func (d *multiDB) CloseGoneSession(_ context.Context, sessionID string) error {
+// CloseGoneSession records "nas/session": the NAS has to come through, since
+// another NAS may hold a live session with the same id.
+func (d *multiDB) CloseGoneSession(_ context.Context, nasIP, sessionID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.closed = append(d.closed, sessionID)
+	d.closed = append(d.closed, nasIP+"/"+sessionID)
 	return nil
 }
 
@@ -135,6 +137,36 @@ func coaTask(t *testing.T, subscriberID int) *jobqueue.Task {
 	return jobqueue.NewTask(TaskTypeCoA, payload)
 }
 
+// rateRecorder stands in for the live-session cache a CoA refreshes.
+type rateRecorder struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (r *rateRecorder) UpdateSpeedProfile(_ context.Context, nasIP, sessionID, rate string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.seen = append(r.seen, nasIP+"/"+sessionID+"="+rate)
+	return nil
+}
+
+// The rate a CoA applied is recorded against the session it went to, named
+// by its NAS too: another NAS's session with the same id is someone else's.
+func TestFR_FUP_002_ARateChangeIsRecordedOnTheSessionItReached(t *testing.T) {
+	secret := []byte("coa-secret")
+	p, _ := startRecordingNAS(t, secret, radius.CodeCoAACK, 0)
+	rates := &rateRecorder{}
+	h := NewCoAHandler(&multiDB{sessions: sessionsOn(1)}, secret)
+	h.SetPort(p)
+	h.SetLiveSessions(rates)
+	if err := h.ProcessTask(context.Background(), coaTask(t, 48)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rates.seen) != 1 || rates.seen[0] != "127.0.0.1/sess-1=10M/10M" {
+		t.Errorf("rate recorded as %v; want 127.0.0.1/sess-1=10M/10M", rates.seen)
+	}
+}
+
 func TestFR_BIL_004_ADisconnectEndsEverySessionTheSubscriberHolds(t *testing.T) {
 	secret := []byte("pod-secret")
 	p, nasRec := startRecordingNAS(t, secret, radius.CodeDisconnectACK, 0)
@@ -212,7 +244,7 @@ func TestFR_AAA_003_ASessionTheNASDisownsIsClosed(t *testing.T) {
 		h.SetPort(p)
 		_ = h.ProcessTask(context.Background(), podTask(t, 46))
 		got := db.closedSessions()
-		if tc.closed && (len(got) != 2 || got[0] != "sess-1" || got[1] != "sess-2") {
+		if tc.closed && (len(got) != 2 || got[0] != "127.0.0.1/sess-1" || got[1] != "127.0.0.1/sess-2") {
 			t.Errorf("%s: closed %v, want both sessions", name, got)
 		}
 		if !tc.closed && len(got) != 0 {

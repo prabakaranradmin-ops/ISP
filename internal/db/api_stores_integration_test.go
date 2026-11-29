@@ -265,7 +265,7 @@ func TestFUPStore_ResolveSessionSubscriber(t *testing.T) {
 	store := database.FUP()
 
 	t.Run("a live session resolves to its subscriber and NAS", func(t *testing.T) {
-		subscriberID, nasIP, err := store.ResolveSessionSubscriber(ctx, "live-session-1")
+		subscriberID, nasIP, err := store.ResolveSessionSubscriber(ctx, "live-session-1", "")
 		if err != nil {
 			t.Fatalf("ResolveSessionSubscriber: %v", err)
 		}
@@ -278,13 +278,13 @@ func TestFUPStore_ResolveSessionSubscriber(t *testing.T) {
 	})
 
 	t.Run("a closed session is not resolvable", func(t *testing.T) {
-		if _, _, err := store.ResolveSessionSubscriber(ctx, "closed-session-1"); err == nil {
+		if _, _, err := store.ResolveSessionSubscriber(ctx, "closed-session-1", ""); err == nil {
 			t.Error("expected an error for a session that has already stopped")
 		}
 	})
 
 	t.Run("an unknown session_id is not resolvable", func(t *testing.T) {
-		if _, _, err := store.ResolveSessionSubscriber(ctx, "never-existed"); err == nil {
+		if _, _, err := store.ResolveSessionSubscriber(ctx, "never-existed", ""); err == nil {
 			t.Error("expected an error for an unknown session_id")
 		}
 	})

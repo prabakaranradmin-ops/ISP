@@ -129,7 +129,7 @@ func TestFR_AAA_002_OpenConnectionsCountLinesNotDevicesOrRedials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.StopSession(ctx, "ended", 0, 0, "User-Request"); err != nil {
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.1", SessionID: "ended"}, 0, 0, "User-Request"); err != nil {
 		t.Fatal(err)
 	}
 

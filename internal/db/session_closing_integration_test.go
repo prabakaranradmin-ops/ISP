@@ -163,7 +163,7 @@ func TestFR_AAA_003_OnlyTheSameDeviceDiallingAgainSupersedesASession(t *testing.
 	if !equalStrings(reachable, []string{"home", "laptop-hotspot", "laptop-pppoe", "phone-again"}) {
 		t.Errorf("sessions a CoA reaches for the home-and-phone subscriber: %v", reachable)
 	}
-	if ok, err := s.UpdateSessionOctets(ctx, "home", 10, 20); err != nil || !ok {
+	if ok, err := s.UpdateSessionOctets(ctx, radius.SessionRef{NASIP: nas, SessionID: "home"}, 10, 20); err != nil || !ok {
 		t.Errorf("the home router's interim update no longer matches its row (%v %v): its usage stops counting", ok, err)
 	}
 }
@@ -193,7 +193,7 @@ func TestFR_AAA_003_ANASRestartClosesTheSessionsItHeld(t *testing.T) {
 		}
 		startedAgo(ctx, t, pool, st.id, st.ago)
 	}
-	if _, err := s.StopSession(ctx, "ended-earlier", 5, 5, "User-Request"); err != nil {
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.1", SessionID: "ended-earlier"}, 5, 5, "User-Request"); err != nil {
 		t.Fatal(err)
 	}
 	var endedAt time.Time

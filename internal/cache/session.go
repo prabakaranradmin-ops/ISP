@@ -129,17 +129,26 @@ func (s *SessionStore) Put(ctx context.Context, sess radius.LiveSession) error {
 // by session_id rather than subscriber_id: the RADIUS daemon's accounting
 // path does not re-resolve which subscriber owns an interim record (Put
 // already recorded that at Accounting-Start), so matching here in SQL avoids
-// carrying that correlation in Go.
-func (s *SessionStore) UpdateOctets(ctx context.Context, sessionID string, inputOctets, outputOctets int64) error {
+// carrying that correlation in Go. The NAS is part of the match because the
+// session id alone is not unique (radius.SessionRef): another NAS's session
+// with the same id would otherwise overwrite this subscriber's row.
+func (s *SessionStore) UpdateOctets(ctx context.Context, ref radius.SessionRef, inputOctets, outputOctets int64) error {
 	const q = `
 		UPDATE live_sessions
-		SET bytes_in = $2, bytes_out = $3, bytes_total = bytes_total, updated_at = now()
-		WHERE session_id = $1`
-	if _, err := s.pool.Exec(ctx, q, sessionID, inputOctets, outputOctets); err != nil {
-		return fmt.Errorf("cache: update session octets for %q: %w", sessionID, err)
+		SET bytes_in = $4, bytes_out = $5, bytes_total = bytes_total, updated_at = now()
+		WHERE ` + liveSessionRef
+	if _, err := s.pool.Exec(ctx, q, ref.SessionID, ref.NASIP, ref.Username, inputOctets, outputOctets); err != nil {
+		return fmt.Errorf("cache: update session octets for %q: %w", ref.SessionID, err)
 	}
 	return nil
 }
+
+// liveSessionRef selects the row a radius.SessionRef names, with $1 the
+// session id, $2 the NAS and $3 the record's User-Name: the row for that
+// session on that NAS, or the record's own subscriber's row for it. There
+// is one row per subscriber, so the second never reaches anyone else's.
+const liveSessionRef = `session_id = $1
+		  AND (nas_ip = $2 OR subscriber_id IN (SELECT id FROM subscribers WHERE username = $3::text))`
 
 // Delete removes a session by subscriber id — the public, subscriber-facing
 // removal path (e.g. a manual disconnect from the operations console).
@@ -152,9 +161,10 @@ func (s *SessionStore) Delete(ctx context.Context, subscriberID int) error {
 
 // DeleteBySessionID removes a session at Accounting-Stop, matched the same
 // way UpdateOctets is — see its comment.
-func (s *SessionStore) DeleteBySessionID(ctx context.Context, sessionID string) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM live_sessions WHERE session_id = $1`, sessionID); err != nil {
-		return fmt.Errorf("cache: delete session %q: %w", sessionID, err)
+func (s *SessionStore) DeleteBySessionID(ctx context.Context, ref radius.SessionRef) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM live_sessions WHERE `+liveSessionRef,
+		ref.SessionID, ref.NASIP, ref.Username); err != nil {
+		return fmt.Errorf("cache: delete session %q: %w", ref.SessionID, err)
 	}
 	return nil
 }
@@ -248,13 +258,14 @@ func (s *SessionStore) PortalSession(ctx context.Context, subscriberID int) (*po
 // the portal's live-usage panel reflects the rate the subscriber is
 // actually getting rather than the value captured once at Accounting-Start
 // — without this, a mid-session override or throttle change never reaches
-// the cache row PortalSession reads from.
-func (s *SessionStore) UpdateSpeedProfile(ctx context.Context, sessionID, rateLimit string) error {
+// the cache row PortalSession reads from. Matched with the NAS, as
+// UpdateOctets is.
+func (s *SessionStore) UpdateSpeedProfile(ctx context.Context, nasIP, sessionID, rateLimit string) error {
 	const q = `
 		UPDATE live_sessions
 		SET speed_profile = $2, updated_at = now()
-		WHERE session_id = $1`
-	if _, err := s.pool.Exec(ctx, q, sessionID, rateLimit); err != nil {
+		WHERE session_id = $1 AND nas_ip = $3`
+	if _, err := s.pool.Exec(ctx, q, sessionID, rateLimit, nasIP); err != nil {
 		return fmt.Errorf("cache: update speed profile for %q: %w", sessionID, err)
 	}
 	return nil

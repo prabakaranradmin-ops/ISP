@@ -62,6 +62,12 @@ func TestFR_AAA_002_TheReportListsWhoIsOverAndInWhatMode(t *testing.T) {
 			t.Errorf("no disconnect for session %s that comes back to the report", id)
 		}
 	}
+	// Each names its own router, which a session id alone does not.
+	for _, nas := range []string{"10.0.0.1", "10.0.0.2"} {
+		if !strings.Contains(raw, `name="nas_ip" value="`+nas+`"`) {
+			t.Errorf("no disconnect form names router %s", nas)
+		}
+	}
 
 	// After a disconnect the operator lands back on the report, not on the
 	// list of everyone online.

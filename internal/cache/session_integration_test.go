@@ -97,7 +97,7 @@ func putSession(ctx context.Context, t *testing.T, store *cache.SessionStore, in
 		t.Fatalf("Put: %v", err)
 	}
 	if in != 0 || out != 0 {
-		if err := store.UpdateOctets(ctx, "sess-live-001", in, out); err != nil {
+		if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "sess-live-001"}, in, out); err != nil {
 			t.Fatalf("UpdateOctets: %v", err)
 		}
 	}
@@ -283,19 +283,67 @@ func TestSessionStore_Delete(t *testing.T) {
 }
 
 // TestSessionStore_DeleteBySessionID verifies the Accounting-Stop path, which
-// keys on Acct-Session-Id rather than subscriber id — the daemon does not
-// re-resolve which subscriber a stop record belongs to.
+// keys on the NAS and Acct-Session-Id rather than subscriber id — the daemon
+// does not re-resolve which subscriber a stop record belongs to.
 func TestSessionStore_DeleteBySessionID(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
 
 	putSession(ctx, t, store, 0, 0)
-	if err := store.DeleteBySessionID(ctx, "sess-live-001"); err != nil {
+	// Another NAS ending its own session of the same id, and updating it
+	// first, leaves this subscriber's alone.
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.9", SessionID: "sess-live-001"}, 7, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteBySessionID(ctx, radius.SessionRef{NASIP: "10.10.0.9", SessionID: "sess-live-001"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.BytesIn != 0 {
+		t.Fatalf("another NAS's session of the same id reached this one: %+v %v", got, err)
+	}
+	// Nor does another subscriber's record that names them.
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.9", SessionID: "sess-live-001", Username: "someone-else"}, 8, 8); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.BytesIn != 0 {
+		t.Fatalf("another subscriber's record of the same id reached this one: %+v %v", got, err)
+	}
+	// The subscriber's own NAS, from an address it was not recorded under,
+	// still reaches it by the record's User-Name.
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "127.0.0.1", SessionID: "sess-live-001", Username: "live@isp"}, 9, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.BytesIn != 9 {
+		t.Fatalf("the subscriber's own update from a new address: %+v %v", got, err)
+	}
+	if err := store.DeleteBySessionID(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "sess-live-001"}); err != nil {
 		t.Fatalf("DeleteBySessionID: %v", err)
 	}
 	got, err := store.Get(ctx, testSubscriberID)
 	if err != nil || got != nil {
 		t.Errorf("want (nil, nil) after stop, got (%+v, %v)", got, err)
+	}
+}
+
+// TestSessionStore_ARateChangeReachesOnlyThatNASsSession — a CoA's new rate
+// is written to the session it was sent to; another NAS's session with the
+// same id belongs to someone else.
+func TestSessionStore_ARateChangeReachesOnlyThatNASsSession(t *testing.T) {
+	store, _ := newStore(t)
+	ctx := context.Background()
+
+	putSession(ctx, t, store, 0, 0)
+	if err := store.UpdateSpeedProfile(ctx, "10.10.0.9", "sess-live-001", "1M/1M"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.SpeedProfile != "100M/100M" {
+		t.Fatalf("another NAS's rate change reached this session: %+v %v", got, err)
+	}
+	if err := store.UpdateSpeedProfile(ctx, "10.10.0.1", "sess-live-001", "10M/10M"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.SpeedProfile != "10M/10M" {
+		t.Errorf("the session's own rate change: %+v %v", got, err)
 	}
 }
 
@@ -348,7 +396,7 @@ func TestSessionStore_InterimUpdateRefreshesStaleness(t *testing.T) {
 		t.Fatalf("age the row: %v", err)
 	}
 
-	if err := store.UpdateOctets(ctx, "sess-live-001", 500, 600); err != nil {
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "sess-live-001"}, 500, 600); err != nil {
 		t.Fatalf("UpdateOctets: %v", err)
 	}
 
