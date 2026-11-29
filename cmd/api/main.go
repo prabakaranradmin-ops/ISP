@@ -255,15 +255,18 @@ func run(ctx context.Context) error {
 		Wallet:   walletSvc,
 		KeyStore: keyStore,
 
-		Ledger:     database.Billing(),
-		Sessions:   sessions,
-		SessionCtl: database.FUP(),
-		Tasks:      taskClient,
-		Invoices:   database.Billing(),
-		PDF:        pdfGen,
-		Tickets:    database.Tickets(),
-		LEA:        database.FUP(),
-		LEAAudit:   database.FUP(),
+		Ledger:   database.Billing(),
+		Sessions: sessions,
+		// Session history, for a status or plan change on a session the
+		// live-session cache has aged out.
+		OpenSessions: database.FUP(),
+		SessionCtl:   database.FUP(),
+		Tasks:        taskClient,
+		Invoices:     database.Billing(),
+		PDF:          pdfGen,
+		Tickets:      database.Tickets(),
+		LEA:          database.FUP(),
+		LEAAudit:     database.FUP(),
 		// Franchise/LCO (FR-FRN-003..006). RevenueStore satisfies both:
 		// the commission engine and the P&L reporting read the same tables.
 		Franchises:       database.Revenue(),

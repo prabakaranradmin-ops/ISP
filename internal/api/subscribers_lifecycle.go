@@ -382,14 +382,14 @@ const lifecycleTaskRetention = 24 * time.Hour
 // plan-change endpoint has no session_id in its URL. A subscriber with no
 // active session needs no CoA — their next login already sees the new plan.
 func enqueueCoAIfSessionActive(ctx context.Context, h *Handler, subscriberID int) {
-	if h.sessions == nil || h.tasks == nil {
+	if h.tasks == nil {
 		return
 	}
-	sess, err := h.sessions.GetActiveSession(ctx, subscriberID)
-	if err != nil || sess == nil {
+	nasIP, ok := sessionToReach(ctx, h, subscriberID)
+	if !ok {
 		return
 	}
-	payload, _ := json.Marshal(fup.CoAPayload{SubscriberID: subscriberID, NasIP: sess.NasIP}) //nolint:errcheck
+	payload, _ := json.Marshal(fup.CoAPayload{SubscriberID: subscriberID, NasIP: nasIP}) //nolint:errcheck
 	task := jobqueue.NewTask(fup.TaskTypeCoA, payload,
 		jobqueue.Queue(fup.QueueNetCommands), jobqueue.MaxRetry(5), jobqueue.Retention(lifecycleTaskRetention))
 	if _, err := h.tasks.Enqueue(task); err != nil {
@@ -435,15 +435,45 @@ func (h *Handler) statusBefore(ctx context.Context, id int) string {
 	return sub.Status
 }
 
+// sessionToReach reports whether a CoA or disconnect for the subscriber has
+// a session to reach, with the NAS of their newest live one when the
+// live-session cache knows it.
+//
+// The cache answers first, and is right whenever it says online. It is not
+// the record, though: its row ages out 30 minutes after the last accounting
+// update, which a NAS that sends no interim updates, a backhaul outage or a
+// lost write all produce while the session is still up. Asked alone, it
+// left a hard-suspended subscriber on such a session at full service.
+// Session history, which the task resolves its sessions from when it runs,
+// decides then. A failure to read it counts as a session: an unneeded
+// disconnect is a task that finds nothing to do, and a missed one is a
+// suspended account at full speed.
+func sessionToReach(ctx context.Context, h *Handler, subscriberID int) (nasIP string, ok bool) {
+	if h.sessions != nil {
+		if sess, err := h.sessions.GetActiveSession(ctx, subscriberID); err == nil && sess != nil {
+			return sess.NasIP, true
+		}
+	}
+	if h.openSessions == nil {
+		return "", false
+	}
+	open, err := h.openSessions.HasOpenSession(ctx, subscriberID)
+	if err != nil {
+		log.Warn().Err(err).Int("subscriber_id", subscriberID).
+			Msg("api: could not read session history; queueing the session change anyway")
+		return "", true
+	}
+	return "", open
+}
+
 // enqueuePoDIfSessionActive mirrors DisconnectSession's PoD-enqueue pattern,
 // starting from a subscriber_id. A subscriber with no active session has
 // nothing to disconnect.
 func enqueuePoDIfSessionActive(ctx context.Context, h *Handler, subscriberID int, username string) {
-	if h.sessions == nil || h.tasks == nil {
+	if h.tasks == nil {
 		return
 	}
-	sess, err := h.sessions.GetActiveSession(ctx, subscriberID)
-	if err != nil || sess == nil {
+	if _, ok := sessionToReach(ctx, h, subscriberID); !ok {
 		return
 	}
 	payload, _ := json.Marshal(fup.PoDPayload{SubscriberID: subscriberID, Username: username}) //nolint:errcheck

@@ -30,6 +30,13 @@ type SessionReader interface {
 	GetActiveSession(ctx context.Context, subscriberID int) (*health.SessionSummary, error)
 }
 
+// OpenSessionChecker reports whether session history has a session open for
+// a subscriber: the record a CoA or disconnect task resolves its sessions
+// from when it runs. Satisfied by *db.FUPStore.
+type OpenSessionChecker interface {
+	HasOpenSession(ctx context.Context, subscriberID int) (bool, error)
+}
+
 // SessionController resolves a NAS-issued session_id to the subscriber and NAS
 // address that own it, and flips FUP throttle state. Satisfied by
 // *db.FUPStore.

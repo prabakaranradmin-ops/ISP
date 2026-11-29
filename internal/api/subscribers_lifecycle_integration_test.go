@@ -260,6 +260,33 @@ func TestChangeSubscriberPlan_NoActiveSession_NoCoAEnqueued(t *testing.T) {
 	}
 }
 
+// TestChangeSubscriberPlan_ASessionOnlyHistoryKnowsGetsTheCoA — the cache
+// has aged the subscriber's live row out, session history still has the
+// session open: the CoA is queued, as it is for one the cache knows.
+func TestChangeSubscriberPlan_ASessionOnlyHistoryKnowsGetsTheCoA(t *testing.T) {
+	lc := &stubLifecycle{info: &api.PlanChangeInfo{Username: "u", OldValidityDays: 30, NewValidityDays: 30}}
+	tasks := &stubTaskEnqueuer{}
+	h := api.NewHandler(api.HandlerDeps{
+		DB: &stubDB{}, KYC: &stubKYC{}, Wallet: billing.NewWalletService(&stubWallet{}),
+		Lifecycle: lc, Sessions: &stubSessionReader{session: nil},
+		OpenSessions: &stubOpenSessions{open: map[int]bool{9: true}}, Tasks: tasks,
+	})
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux, itJWTSecret)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/subscribers/9/plan-change", strings.NewReader(`{"new_plan_id":5}`))
+	req.Header.Set("Authorization", "Bearer "+itRoleToken(t, "billing_admin", false))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d — %s", rec.Code, rec.Body.String())
+	}
+	if got := tasks.snapshot(); len(got) != 1 || got[0].Type() != "network:coa_send" {
+		t.Fatalf("want exactly 1 network:coa_send task, got %+v", got)
+	}
+}
+
 // TestChangeSubscriberPlan_ActiveSession_EnqueuesCoA is the FR-AAA-007 closure
 // this endpoint exists for: a live session must get a CoA so the new rate
 // limit applies without waiting for reauthentication.

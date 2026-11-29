@@ -155,6 +155,17 @@ type SessionLookup interface {
 // new limit anyway.
 func (s *RecurringBillingScanner) SetSessionLookup(l SessionLookup) { s.sessions = l }
 
+// OpenSessionChecker reports whether session history has a session open for
+// a subscriber, the record the CoA task resolves its sessions from.
+// Satisfied by *db.FUPStore.
+type OpenSessionChecker interface {
+	HasOpenSession(ctx context.Context, subscriberID int) (bool, error)
+}
+
+// SetOpenSessions lets a plan change reach a session the live-session cache
+// has lost track of: see sessionToReach.
+func (s *RecurringBillingScanner) SetOpenSessions(c OpenSessionChecker) { s.openSessions = c }
+
 // RecurringBillingScanner auto-renews subscribers from their existing wallet
 // balance once their plan has expired, closing the gap dunning's purely
 // time-based schedule leaves open.
@@ -172,8 +183,9 @@ type RecurringBillingScanner struct {
 	// subCache and sessions are needed only when a renewal changes the
 	// subscriber's plan (FR-BIL-023): the cached auth record has to be
 	// dropped, and a live session told about the new rate limit.
-	subCache CacheInvalidator
-	sessions SessionLookup
+	subCache     CacheInvalidator
+	sessions     SessionLookup
+	openSessions OpenSessionChecker
 }
 
 // SetRunRecorder records each pass for billing staff (FR-BIL-020). Optional,
@@ -720,16 +732,16 @@ func (s *RecurringBillingScanner) announcePlanChange(ctx context.Context, c Rene
 				Msg("billing: auth-cache invalidation failed after a scheduled plan change")
 		}
 	}
-	if s.sessions == nil || s.tasks == nil {
+	if s.tasks == nil {
 		return
 	}
-	sess, err := s.sessions.GetActiveSession(ctx, c.SubscriberID)
-	if err != nil || sess == nil {
-		// No session, or we could not tell. Nothing to re-rate: the new
-		// limit applies on their next authentication.
+	nasIP, ok := s.sessionToReach(ctx, c.SubscriberID)
+	if !ok {
+		// No session: nothing to re-rate. The new limit applies on their
+		// next authentication.
 		return
 	}
-	payload, err := json.Marshal(fup.CoAPayload{SubscriberID: c.SubscriberID, NasIP: sess.NasIP})
+	payload, err := json.Marshal(fup.CoAPayload{SubscriberID: c.SubscriberID, NasIP: nasIP})
 	if err != nil {
 		log.Error().Err(err).Int("subscriber_id", c.SubscriberID).Msg("billing: CoA payload marshal failed")
 		return
@@ -748,6 +760,34 @@ func (s *RecurringBillingScanner) announcePlanChange(ctx context.Context, c Rene
 		log.Error().Err(err).Int("subscriber_id", c.SubscriberID).
 			Msg("billing: CoA enqueue failed after a scheduled plan change")
 	}
+}
+
+// sessionToReach reports whether a CoA for the subscriber has a session to
+// reach, with the NAS of their newest live one when the live-session cache
+// knows it.
+//
+// The cache is not the record: its row ages out 30 minutes after the last
+// accounting update, which a NAS sending no interim updates or a backhaul
+// outage produces while the session is still up, and a subscriber renewed
+// onto a new plan kept the old one's speed on it. Session history, which the
+// CoA task resolves its sessions from, decides when the cache says offline.
+// A failure to read it counts as a session; the task finds out for itself.
+func (s *RecurringBillingScanner) sessionToReach(ctx context.Context, subscriberID int) (nasIP string, ok bool) {
+	if s.sessions != nil {
+		if sess, err := s.sessions.GetActiveSession(ctx, subscriberID); err == nil && sess != nil {
+			return sess.NasIP, true
+		}
+	}
+	if s.openSessions == nil {
+		return "", false
+	}
+	open, err := s.openSessions.HasOpenSession(ctx, subscriberID)
+	if err != nil {
+		log.Warn().Err(err).Int("subscriber_id", subscriberID).
+			Msg("billing: could not read session history; queueing the plan-change CoA anyway")
+		return "", true
+	}
+	return "", open
 }
 
 // duePlanChange returns the scheduled plan change this renewal should

@@ -400,6 +400,26 @@ func (s *FUPStore) ListSubscriberNASSessions(ctx context.Context, subscriberID i
 	return out, rows.Err()
 }
 
+// HasOpenSession reports whether the subscriber has a session open in
+// session history: what a status or plan change asks before queueing a
+// disconnect or CoA when the live-session cache says they are offline
+// (api.OpenSessionChecker, billing.OpenSessionChecker). Served by
+// idx_session_active_subscriber (migration 010).
+func (s *FUPStore) HasOpenSession(ctx context.Context, subscriberID int) (bool, error) {
+	var open bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM subscriber_session_history
+		                WHERE subscriber_id = $1 AND stop_time IS NULL)`, subscriberID).Scan(&open); err != nil {
+		return false, fmt.Errorf("db: open sessions for subscriber %d: %w", subscriberID, err)
+	}
+	return open, nil
+}
+
+var (
+	_ api.OpenSessionChecker     = (*FUPStore)(nil)
+	_ billing.OpenSessionChecker = (*FUPStore)(nil)
+)
+
 // StartSession records a new RADIUS session at Accounting-Start.
 //
 // Idempotent on the NAS and session_id: a NAS retransmits an Accounting-Start it never saw

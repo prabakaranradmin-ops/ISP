@@ -163,6 +163,51 @@ func TestFR_BIL_004_OnlyAChangeOfTermsDisconnects(t *testing.T) {
 	}
 }
 
+// stubOpenSessions answers from session history, standing in for
+// db.FUPStore.HasOpenSession.
+type stubOpenSessions struct {
+	open map[int]bool
+	err  error
+}
+
+func (s *stubOpenSessions) HasOpenSession(_ context.Context, id int) (bool, error) {
+	return s.open[id], s.err
+}
+
+// The live-session cache is not the record. Its row ages out 30 minutes
+// after the last accounting update, which a NAS sending no interim updates,
+// a backhaul outage or a lost write all produce while the session is still
+// up. A disconnect asked of the cache alone was never queued for such a
+// session, and the hard-suspended subscriber kept full service. Session
+// history, which the disconnect task resolves its sessions from, decides
+// when the cache says offline; a failure to read it counts as a session.
+func TestFR_BIL_004_ASessionTheCacheHasLostIsStillEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history *stubOpenSessions
+		want    int
+	}{
+		{"open in history", &stubOpenSessions{open: map[int]bool{5: true}}, 1},
+		{"closed in history", &stubOpenSessions{open: map[int]bool{}}, 0},
+		{"history unreadable", &stubOpenSessions{err: errors.New("db: connection reset")}, 1},
+	} {
+		tasks := &stubTaskEnqueuer{}
+		h := api.NewHandler(api.HandlerDeps{DB: newNamedDB("active"), KYC: &stubKYC{},
+			Wallet:   billing.NewWalletService(&stubWallet{}),
+			Sessions: &stubSessionReader{}, OpenSessions: tc.history,
+			Tasks: tasks, SubCache: &stubSubCache{}})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux, itJWTSecret)
+		rec := httptestJSON(t, mux, http.MethodPatch, "/api/v1/subscribers/5", "billing_admin", `{"status":"hard_suspended"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: PATCH %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+		if got := disconnects(t, tasks); len(got) != tc.want {
+			t.Errorf("%s: %d disconnects queued, want %d", tc.name, len(got), tc.want)
+		}
+	}
+}
+
 // If the status before the change cannot be read, the change still lands
 // and counts as a change of terms: a reconnect costs seconds, a missed one
 // leaves a paying subscriber walled in.

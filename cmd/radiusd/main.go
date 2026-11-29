@@ -462,6 +462,8 @@ func run(ctx context.Context) error {
 	// reconnect.
 	autoRenewalScanner.SetSubscriberCache(subscriberCache)
 	autoRenewalScanner.SetSessionLookup(liveSessions)
+	// And from session history when the cache has aged the session out.
+	autoRenewalScanner.SetOpenSessions(database.FUP())
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

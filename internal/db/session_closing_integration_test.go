@@ -248,3 +248,36 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+// HasOpenSession is what a status or plan change asks when the live-session
+// cache says offline: an open row of the subscriber's own, and nobody
+// else's, is a session to reach; a closed one is not.
+func TestFR_BIL_004_SessionHistoryTellsAStatusChangeThereIsASession(t *testing.T) {
+	ctx := context.Background()
+	d, pool := newTestDB(t)
+	seedPlan(ctx, t, pool, 1, "Home 50", "50M/50M", 0, "", "500.00")
+	seedSubscriber(ctx, t, pool, 1, seedOpts{Username: "online", MobileNumber: "+919820000601"})
+	seedSubscriber(ctx, t, pool, 2, seedOpts{Username: "ended", MobileNumber: "+919820000602"})
+	seedSubscriber(ctx, t, pool, 3, seedOpts{Username: "never", MobileNumber: "+919820000603"})
+	s := d.FUP()
+	for _, st := range []radius.SessionStart{
+		{SubscriberID: 1, SessionID: "up", NASIP: "10.0.0.1"},
+		{SubscriberID: 2, SessionID: "down", NASIP: "10.0.0.1"},
+	} {
+		if err := s.OpenSession(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.StopSession(ctx, radius.SessionRef{NASIP: "10.0.0.1", SessionID: "down"}, 1, 1, "User-Request"); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int]bool{1: true, 2: false, 3: false} {
+		got, err := s.HasOpenSession(ctx, id)
+		if err != nil {
+			t.Fatalf("subscriber %d: %v", id, err)
+		}
+		if got != want {
+			t.Errorf("subscriber %d: open=%v, want %v", id, got, want)
+		}
+	}
+}

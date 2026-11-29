@@ -89,6 +89,7 @@ type Handler struct {
 
 	ledger          LedgerQuerier
 	sessions        SessionReader
+	openSessions    OpenSessionChecker
 	sessionCtl      SessionController
 	tasks           TaskEnqueuer
 	invoices        InvoiceQuerier
@@ -181,8 +182,12 @@ type HandlerDeps struct {
 	Wallet   *billing.WalletService
 	KeyStore crypto.KeyStore
 
-	Ledger           LedgerQuerier
-	Sessions         SessionReader
+	Ledger   LedgerQuerier
+	Sessions SessionReader
+	// OpenSessions decides whether a status or plan change has a session to
+	// disconnect or re-rate when the live-session cache says the subscriber
+	// is offline (sessionToReach).
+	OpenSessions     OpenSessionChecker
 	SessionCtl       SessionController
 	Tasks            TaskEnqueuer
 	Invoices         InvoiceQuerier
@@ -302,6 +307,7 @@ func NewHandler(deps HandlerDeps) *Handler {
 
 		ledger:           deps.Ledger,
 		sessions:         deps.Sessions,
+		openSessions:     deps.OpenSessions,
 		sessionCtl:       deps.SessionCtl,
 		tasks:            deps.Tasks,
 		invoices:         deps.Invoices,

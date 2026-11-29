@@ -376,6 +376,19 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **A status or plan change reaches a session the live cache has lost
+  (2026-11-29).** PATCH and bulk status changes, IP-pool moves, approved
+  terminations and both plan-change paths (the API's and a renewal's)
+  queued their disconnect or CoA only if `live_sessions` said the
+  subscriber was online, and a live row ages out 30 minutes after its last
+  accounting update while the session itself can still be up. With no
+  interim updates (the entry below) that was every session older than half
+  an hour, so a hard suspension left it at full service. When the cache
+  says offline they now ask session history (`FUPStore.HasOpenSession`),
+  which the tasks resolve their sessions from anyway, and an unreadable
+  history counts as a session. `scripts/check_wiring.sh` tracks the
+  renewal scanner's setter; the API's is a `HandlerDeps` field
+  (`OpenSessions`) and is not tracked.
 - **Every Access-Accept now asks for interim accounting (2026-11-29).**
   Nothing did before, and a MikroTik set up as the integration guide said
   sends none: `/ppp aaa interim-update` defaults to `0s`, and a hotspot

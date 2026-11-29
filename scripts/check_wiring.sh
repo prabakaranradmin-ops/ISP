@@ -108,6 +108,11 @@ COMPONENTS=(
     # just left until the entry expires — the upgrade they paid for simply
     # not arriving, with nothing anywhere reporting a problem.
     "autoRenewalScanner.SetSubscriberCache:auth-cache invalidation after a scheduled plan change (FR-BIL-023)"
+    # Unset, a plan change asks only the live-session cache whether there
+    # is a session to re-rate, and a session the cache has aged out (a NAS
+    # sending no interim updates, a backhaul outage) keeps the old plan's
+    # speed until it reconnects. Nothing reports that either.
+    "autoRenewalScanner.SetOpenSessions:session history for the plan-change CoA (FR-BIL-023)"
     # FR-OBS-006. Unwired, middleware.Audit keeps writing its log line and
     # the append-only table stays empty — the feature looks present (the
     # screen renders, the migration applied) and records nothing. Nothing
