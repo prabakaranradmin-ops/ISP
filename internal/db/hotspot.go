@@ -47,7 +47,9 @@ func (s *HotspotStore) AuthorizeMAC(ctx context.Context, mac string, nasID int) 
 	const q = `
 		WITH device_match AS (
 			SELECT s.id, s.username, s.password_hash, s.status, s.plan_id,
-			       p.rate_limit_string, p.fup_throttle_string, s.fup_active
+			       p.rate_limit_string, p.fup_throttle_string, s.fup_active,
+			       -- A registered device has no end date.
+			       0 AS seconds_left
 			  FROM hotspot_devices h
 			  JOIN subscribers s ON s.id = h.subscriber_id
 			  JOIN plans p       ON p.id = s.plan_id
@@ -63,7 +65,11 @@ func (s *HotspotStore) AuthorizeMAC(ctx context.Context, mac string, nasID int) 
 			       COALESCE(s.status, 'active')            AS status,
 			       g.plan_id,
 			       p.rate_limit_string, p.fup_throttle_string,
-			       COALESCE(s.fup_active, FALSE)           AS fup_active
+			       COALESCE(s.fup_active, FALSE)           AS fup_active,
+			       -- Counted here, by the clock that decides expires_at > NOW(),
+			       -- so a RADIUS host whose clock disagrees cannot shorten or
+			       -- stretch it. At least 1, since the grant is live.
+			       GREATEST(CEIL(EXTRACT(EPOCH FROM g.expires_at - NOW())), 1)::int AS seconds_left
 			  FROM hotspot_grants g
 			  JOIN plans p          ON p.id = g.plan_id
 			  LEFT JOIN subscribers s ON s.id = g.subscriber_id
@@ -83,7 +89,7 @@ func (s *HotspotStore) AuthorizeMAC(ctx context.Context, mac string, nasID int) 
 	var fupThrottle *string
 	err := s.pool.QueryRow(ctx, q, mac, nasID).Scan(
 		&sub.ID, &sub.Username, &sub.PasswordHash, &sub.Status, &sub.PlanID,
-		&sub.RateLimitStr, &fupThrottle, &sub.FUPActive)
+		&sub.RateLimitStr, &fupThrottle, &sub.FUPActive, &sub.GrantSecondsLeft)
 	if isNoRows(err) {
 		return nil, nil
 	}

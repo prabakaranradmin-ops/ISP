@@ -2,6 +2,7 @@ package radius
 
 import (
 	"context"
+	"math"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -200,9 +201,30 @@ func (d *RadiusDaemon) handleMAB(ctx context.Context, w radius.ResponseWriter, r
 	// address belongs to their line, and handing it to a phone as well puts
 	// two sessions on one address.
 	rfc2865.FramedIPAddress_Del(resp)
+	limitToGrant(resp, sub.GrantSecondsLeft)
 
 	mabAttemptsTotal.WithLabelValues("accepted").Inc()
 	d.authAccepted(r, MethodMAB)
 	w.Write(resp) //nolint:errcheck,gosec
 	return true
+}
+
+// limitToGrant ends a login authorised by a captive-portal grant when the
+// grant ends (FR-HSP-001), by sending the seconds it has left as
+// Session-Timeout. A plan's own Session-Timeout stays when it is the sooner.
+//
+// A grant's expiry otherwise only refused the next login, and a session
+// that never dropped ran on past it for as long as the device stayed
+// connected: a MikroTik hotspot user profile's session-timeout defaults to
+// 0s, and RADIUS Session-Timeout "overrides session-timeout in the default
+// configuration" (RouterOS 7.25 manual). Nothing sent one.
+func limitToGrant(resp *radius.Packet, secondsLeft int) {
+	if secondsLeft <= 0 {
+		return
+	}
+	// 0 from a plan is no limit at all on most NASes, so it is not sooner.
+	if plan, err := rfc2865.SessionTimeout_Lookup(resp); err == nil && plan > 0 && int64(plan) <= int64(secondsLeft) {
+		return
+	}
+	_ = rfc2865.SessionTimeout_Set(resp, rfc2865.SessionTimeout(uint32(min(secondsLeft, math.MaxUint32)))) //nolint:gosec // bounded on the line itself
 }

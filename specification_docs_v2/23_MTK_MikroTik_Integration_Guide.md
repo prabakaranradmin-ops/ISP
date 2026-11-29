@@ -154,6 +154,17 @@ Leave the profile's `radius-interim-update` at its default, `received`:
 the hotspot then reports usage as often as the Access-Accept's
 `Acct-Interim-Interval` asks, every 300 seconds unless the plan says.
 
+A device signed in with a voucher, or through a subscriber's portal
+sign-in, is logged out when that grant runs out: its Access-Accept carries
+the seconds the grant has left as `Session-Timeout`, which overrides the
+user profile's `session-timeout`. Leave that at its default (`0s`): it now
+governs only the logins RADIUS sends no `Session-Timeout` for, which are
+registered devices whose plan sets none. Devices signed in before
+this stack started sending it keep their sessions until they disconnect,
+so remove them once after upgrading (`/ip hotspot active remove [find]`
+in a quiet hour). Registered devices (MAB, §3) have no end date and get
+no `Session-Timeout` unless their plan sets one.
+
 If this router will also do MAC-Authentication-Bypass (password-less
 reconnect for known devices), set `allow_mab: true` in §3 *and*:
 

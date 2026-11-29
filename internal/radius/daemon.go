@@ -226,6 +226,12 @@ type Subscriber struct {
 	// extra-connection products (see connlimit.go). Zero means unknown and
 	// is treated as one.
 	ConnectionLimit int
+	// GrantSecondsLeft is how long the captive-portal grant that authorised
+	// a MAC login (a voucher, or a subscriber's portal sign-in) has left,
+	// counted by the database's clock. Zero means the login has no end
+	// date: a registered device, or any login that is not MAB through a
+	// grant. See handleMAB.
+	GrantSecondsLeft int
 }
 
 // radiusJob bundles the ResponseWriter and Request so both can pass through the worker queue.

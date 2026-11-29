@@ -75,6 +75,11 @@ type cachedSubscriber struct {
 	// treats as one, and a subscriber who bought extra connections would be
 	// refused their second login whenever they reconnected within the TTL.
 	ConnectionLimit int
+	// GrantSecondsLeft mirrors radius.Subscriber.GrantSecondsLeft so every
+	// field survives a hit. Only MAC logins set it, and those do not come
+	// through this cache; were one to, a hit would replay seconds counted up
+	// to a TTL earlier, a TTL's worth of grace and no more.
+	GrantSecondsLeft int
 	// NotFound records a negative result, so a flood of requests for a username
 	// that does not exist cannot turn into a flood of database queries.
 	NotFound bool
@@ -134,6 +139,7 @@ func (c *SubscriberCache) GetSubscriberByUsername(ctx context.Context, username 
 			StaticIP:               entry.StaticIP,
 			Shaping:                entry.Shaping,
 			ConnectionLimit:        entry.ConnectionLimit,
+			GrantSecondsLeft:       entry.GrantSecondsLeft,
 		}, nil
 	}
 	subscriberCacheMisses.Inc()
@@ -168,6 +174,7 @@ func (c *SubscriberCache) cacheResult(key string, sub *radius.Subscriber, userna
 			StaticIP:               sub.StaticIP,
 			Shaping:                sub.Shaping,
 			ConnectionLimit:        sub.ConnectionLimit,
+			GrantSecondsLeft:       sub.GrantSecondsLeft,
 		}
 	}
 

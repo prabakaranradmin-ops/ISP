@@ -376,6 +376,23 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **A voucher's session ends when the voucher does (2026-11-29).** A
+  grant's `expires_at` only refused the next MAC login. Nothing ended a
+  session already running, and the MAB Accept carried no
+  `Session-Timeout`, so a device that never dropped stayed online past its
+  voucher for as long as it stayed connected: a MikroTik hotspot user
+  profile's `session-timeout` defaults to `0s`, and RADIUS
+  `Session-Timeout` "overrides session-timeout in the default
+  configuration" (RouterOS 7.25 manual). Shown with a real MAC
+  Access-Request over UDP before the fix: Accept, no Session-Timeout. Now
+  `AuthorizeMAC` returns the grant's seconds left, counted by the
+  database's clock, and `handleMAB` sends them as `Session-Timeout`
+  unless the plan's own is sooner; registered devices get none. Covers
+  subscribers' portal sign-ins as well as vouchers. **Not verified on
+  hardware**, and there is no server-side backstop: a NAS that ignores the
+  attribute, or a session that signed in before the deploy, still runs on
+  until it drops (the MikroTik guide §4.3 says to clear active hotspot
+  hosts once after upgrading).
 - **A voucher's data cap counts every session, not only the current one
   (2026-11-29, migration 079).** `RecordGrantUsage` assigned each record's
   running total to the grant. Right within a session, wrong across them: a

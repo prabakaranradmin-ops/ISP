@@ -207,6 +207,10 @@ broken network rather than a spent voucher. Set `0` for time-only vouchers.
 The cap covers everything the device used on the voucher, across every time it
 reconnected while the voucher lasted, not only its current connection.
 
+A voucher's time limit ends the session it is being used for, not only the next
+sign-in: the router is told how long the voucher has left when the device signs
+in, and logs it out then.
+
 `batch_ref` groups a printed batch so it can be reconciled later via
 `GET /api/v1/hotspot/vouchers?batch_ref=cafe-oct`. Listings never include codes.
 

@@ -68,7 +68,13 @@ func startAccountingDaemon(t *testing.T, database *db.DB, extras ...func(*isprad
 	for _, extra := range extras {
 		extra(daemon)
 	}
+	runRadiusDaemon(t, daemon)
+	return acctAddr
+}
 
+// runRadiusDaemon starts daemon and stops it when the test ends.
+func runRadiusDaemon(t *testing.T, daemon *ispradius.RadiusDaemon) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -85,8 +91,6 @@ func startAccountingDaemon(t *testing.T, database *db.DB, extras ...func(*isprad
 			t.Log("radius daemon did not shut down in time")
 		}
 	})
-
-	return acctAddr
 }
 
 // sendAccounting sends one Accounting-Request and waits for the response,

@@ -32,14 +32,17 @@ const (
 	mabSecretPT = "per-nas-secret"
 )
 
-type mabDevices struct{ rows []nas.DeviceRow }
+type mabDevices struct {
+	rows  []nas.DeviceRow
+	reply []nas.ReplyAttribute
+}
 
 func (s *mabDevices) ListNASDevices(context.Context) ([]nas.DeviceRow, error) { return s.rows, nil }
 func (s *mabDevices) ListPlanNASProfiles(context.Context) ([]nas.PlanProfileRow, error) {
 	return nil, nil
 }
 func (s *mabDevices) ListEnabledReplyAttributes(context.Context) ([]nas.ReplyAttribute, error) {
-	return nil, nil
+	return s.reply, nil
 }
 
 // fakeMAB answers AuthorizeMAC from a fixed registration, and records what
@@ -66,7 +69,7 @@ func (f *fakeMAB) AuthorizeMAC(_ context.Context, mac string, nasID int) (*Subsc
 	return nil, nil
 }
 
-func mabResolver(t *testing.T) *nas.Resolver {
+func mabResolver(t *testing.T, reply ...nas.ReplyAttribute) *nas.Resolver {
 	t.Helper()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -87,7 +90,7 @@ func mabResolver(t *testing.T) *nas.Resolver {
 	r := nas.NewResolver(&mabDevices{rows: []nas.DeviceRow{
 		{ID: mabNASID, IP: mabNASIP, Vendor: "mikrotik", RadiusSecretEncrypted: secret, AllowMAB: true},
 		{ID: plainNASID, IP: plainNASIP, Vendor: "mikrotik", RadiusSecretEncrypted: secret},
-	}}, ks, []byte("global-secret"), 3799)
+	}, reply: reply}, ks, []byte("global-secret"), 3799)
 	if err := r.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
@@ -217,6 +220,64 @@ func TestFR_HSP_002_MABFollowsTheSameStatusRuleAsPAP(t *testing.T) {
 		}
 		if _, code := runMAB(t, d, mabRequest(t, mabNASIP, registered, "")); code != want {
 			t.Errorf("%s subscriber got %v over MAB, want %v (what PAP gives them)", status, code, want)
+		}
+	}
+}
+
+// A login through a captive-portal grant ends when the grant does: the
+// Accept carries the seconds the grant has left as Session-Timeout, unless
+// the plan's own is sooner (FR-HSP-001). Without it a session that never
+// dropped outlived its voucher.
+func TestFR_HSP_001_AGrantsLoginEndsWhenTheGrantDoes(t *testing.T) {
+	planTimeout := func(v string) nas.ReplyAttribute {
+		return nas.ReplyAttribute{PlanID: 3, Vendor: nas.VendorMikrotik,
+			Name: "Session-Timeout", Value: v, Enabled: true}
+	}
+	cases := []struct {
+		name        string
+		secondsLeft int
+		plan        []nas.ReplyAttribute
+		want        uint32 // 0: no Session-Timeout at all
+	}{
+		{"a grant with ten minutes left", 600, nil, 600},
+		{"a plan's longer timeout gives way to the grant", 600, []nas.ReplyAttribute{planTimeout("86400")}, 600},
+		{"a plan's shorter timeout stays", 600, []nas.ReplyAttribute{planTimeout("300")}, 300},
+		{"a plan's 0 is no limit, so the grant's applies", 600, []nas.ReplyAttribute{planTimeout("0")}, 600},
+		{"a registered device has no end date", 0, nil, 0},
+		{"a registered device keeps its plan's timeout", 0, []nas.ReplyAttribute{planTimeout("3600")}, 3600},
+	}
+	for _, tc := range cases {
+		sub := activeHotspotSub()
+		sub.GrantSecondsLeft = tc.secondsLeft
+		d := &RadiusDaemon{}
+		d.SetNASResolver(mabResolver(t, tc.plan...))
+		d.SetMABQuerier(&fakeMAB{sub: sub})
+
+		w := &mabWriter{}
+		if !d.handleMAB(context.Background(), w, mabRequest(t, mabNASIP, registered, "")) || len(w.packets) != 1 {
+			t.Fatalf("%s: not answered", tc.name)
+		}
+		resp := w.packets[0]
+		if resp.Code != radius.CodeAccessAccept {
+			t.Fatalf("%s: %v", tc.name, resp.Code)
+		}
+		got, err := rfc2865.SessionTimeout_Lookup(resp)
+		switch {
+		case tc.want == 0 && err == nil:
+			t.Errorf("%s: Session-Timeout %d, want none", tc.name, got)
+		case tc.want != 0 && err != nil:
+			t.Errorf("%s: no Session-Timeout, want %d", tc.name, tc.want)
+		case tc.want != 0 && uint32(got) != tc.want:
+			t.Errorf("%s: Session-Timeout %d, want %d", tc.name, got, tc.want)
+		}
+		n := 0
+		for _, avp := range resp.Attributes {
+			if avp.Type == rfc2865.SessionTimeout_Type {
+				n++
+			}
+		}
+		if n > 1 {
+			t.Errorf("%s: %d Session-Timeout attributes; a NAS takes one", tc.name, n)
 		}
 	}
 }

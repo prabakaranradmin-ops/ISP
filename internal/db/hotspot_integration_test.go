@@ -9,13 +9,22 @@ package db_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"layeh.com/radius"
+	"layeh.com/radius/rfc2865"
+
+	"github.com/maaransoft/isp-bss-oss/internal/db"
 	"github.com/maaransoft/isp-bss-oss/internal/hotspot"
+	"github.com/maaransoft/isp-bss-oss/internal/nas"
+	ispradius "github.com/maaransoft/isp-bss-oss/internal/radius"
+	"github.com/maaransoft/isp-bss-oss/pkg/crypto"
 )
 
 func seedNAS(ctx context.Context, t *testing.T, pool *pgxpool.Pool, id int, ip string, allowMAB bool) {
@@ -400,5 +409,146 @@ func TestFR_HSP_001_ExpiredGrantStopsAuthorising(t *testing.T) {
 	}
 	if revoked != nil {
 		t.Error("a revoked grant must stop authorising immediately")
+	}
+}
+
+var mabTestSecret = []byte("mab-e2e-secret")
+
+// startMABDaemon runs the real daemon wired for the hotspot as cmd/radiusd
+// wires it — the real NAS inventory, decrypted with a key store, and the real
+// hotspot store — with 127.0.0.1 registered as a MikroTik that allows MAB,
+// and returns the authentication address.
+func startMABDaemon(t *testing.T, database *db.DB, pool *pgxpool.Pool) string {
+	t.Helper()
+	ctx := context.Background()
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := crypto.NewInMemoryKeyStore(map[string][]byte{"v1": key}, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := crypto.NewAESEncryptor(keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := enc.Encrypt(string(mabTestSecret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedEncryptionKey(ctx, t, pool, "v1")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO nas_devices (id, ip, vendor, radius_secret_encrypted, key_version_id, allow_mab)
+		VALUES (90, '127.0.0.1', 'mikrotik', $1, 'v1', TRUE)`, ciphertext); err != nil {
+		t.Fatalf("seed MAB NAS: %v", err)
+	}
+	resolver := nas.NewResolver(database.NAS(), keys, mabTestSecret, 3799)
+	if err := resolver.Refresh(ctx); err != nil {
+		t.Fatalf("resolver refresh: %v", err)
+	}
+
+	authAddr := fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t))
+	daemon := ispradius.NewRadiusDaemon(authAddr, mabTestSecret, database.Radius(),
+		[]byte("verifier-secret-32-bytes-minimum-len"))
+	daemon.SetAcctAddr(fmt.Sprintf("127.0.0.1:%d", freeUDPPort(t)))
+	daemon.SetNASResolver(resolver)
+	daemon.SetMABQuerier(database.Hotspot())
+	runRadiusDaemon(t, daemon)
+	return authAddr
+}
+
+// macLogin sends the Access-Request a MikroTik hotspot sends for a device
+// logging in by MAC, and returns the answer.
+func macLogin(t *testing.T, addr, mac string) *radius.Packet {
+	t.Helper()
+	pkt := radius.New(radius.CodeAccessRequest, mabTestSecret)
+	if err := rfc2865.UserName_SetString(pkt, mac); err != nil {
+		t.Fatal(err)
+	}
+	if err := rfc2865.UserPassword_SetString(pkt, mac); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resp, err := radius.Exchange(ctx, pkt, addr)
+		cancel()
+		if err == nil {
+			return resp
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no answer from %s: %v", addr, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestFR_HSP_001_AVoucherSessionEndsWhenTheVoucherDoes — a voucher is sold
+// for a length of time, and its grant's expiry only stopped the next login.
+// A session that never dropped ran on past it for as long as the device
+// stayed connected: a MikroTik hotspot user profile's session-timeout
+// defaults to 0s, and RADIUS Session-Timeout "overrides session-timeout in
+// the default configuration" (RouterOS 7.25 manual), which nothing sent.
+// The Accept now carries the time the grant has left.
+func TestFR_HSP_001_AVoucherSessionEndsWhenTheVoucherDoes(t *testing.T) {
+	database, pool := newTestDB(t)
+	ctx := context.Background()
+
+	seedPlan(ctx, t, pool, 1, "Hotspot", "10M/10M", 0, "", "20.00")
+	seedSubscriber(ctx, t, pool, 1, seedOpts{Username: "cafe@isp", PlanID: 1})
+	store := database.Hotspot()
+	addr := startMABDaemon(t, database, pool)
+
+	// A 60-minute voucher: seedRedeemedVoucher redeems for 120, so this one
+	// is made here.
+	const voucherMAC = "AA:BB:CC:DD:EE:31"
+	if _, err := store.CreateVoucher(ctx, hotspot.NewVoucher{
+		CodeHash: "hash-timed", CodePrefix: "HS-T", PlanID: 1,
+		DurationMinutes: 60, CreatedBy: "owner",
+	}); err != nil {
+		t.Fatalf("CreateVoucher: %v", err)
+	}
+	if id, err := store.RedeemVoucher(ctx, "hash-timed", voucherMAC, nil); err != nil || id == 0 {
+		t.Fatalf("RedeemVoucher: id=%d err=%v", id, err)
+	}
+	resp := macLogin(t, addr, voucherMAC)
+	if resp.Code != radius.CodeAccessAccept {
+		t.Fatalf("a live voucher's device must be accepted, got %v", resp.Code)
+	}
+	timeout, err := rfc2865.SessionTimeout_Lookup(resp)
+	if err != nil {
+		t.Fatal("the Accept carries no Session-Timeout, so the session outlives the voucher")
+	}
+	if timeout > 3600 || timeout < 3500 {
+		t.Errorf("Session-Timeout %d, want what the 60-minute voucher has left", timeout)
+	}
+
+	// A subscriber's portal sign-in is a grant too, for the minutes it was
+	// given.
+	const portalMAC = "AA:BB:CC:DD:EE:32"
+	if id, err := store.GrantForSubscriber(ctx, portalMAC, 1, nil, 30); err != nil || id == 0 {
+		t.Fatalf("GrantForSubscriber: id=%d err=%v", id, err)
+	}
+	resp = macLogin(t, addr, portalMAC)
+	if resp.Code != radius.CodeAccessAccept {
+		t.Fatalf("a live portal grant's device must be accepted, got %v", resp.Code)
+	}
+	if timeout, err := rfc2865.SessionTimeout_Lookup(resp); err != nil || timeout > 1800 || timeout < 1700 {
+		t.Errorf("portal grant: Session-Timeout %d (err %v), want what its 30 minutes have left", timeout, err)
+	}
+
+	// A registered device has no end date, and is not given one.
+	const deviceMAC = "AA:BB:CC:DD:EE:33"
+	if _, err := store.RegisterDevice(ctx, deviceMAC, 1, "phone", nil); err != nil {
+		t.Fatalf("RegisterDevice: %v", err)
+	}
+	resp = macLogin(t, addr, deviceMAC)
+	if resp.Code != radius.CodeAccessAccept {
+		t.Fatalf("a registered device must be accepted, got %v", resp.Code)
+	}
+	if timeout, err := rfc2865.SessionTimeout_Lookup(resp); err == nil {
+		t.Errorf("a registered device was given Session-Timeout %d; it has no grant to run out", timeout)
 	}
 }
