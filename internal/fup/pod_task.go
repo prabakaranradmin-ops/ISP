@@ -113,10 +113,17 @@ func (h *PoDHandler) ProcessTask(ctx context.Context, t *jobqueue.Task) error {
 		// suspension that cut the PPPoE line and left a hotspot phone online
 		// would have suspended nothing that mattered. See subscriberSessions.
 		sessions, _, _, err = subscriberSessions(ctx, h.db, p.SubscriberID)
+		if errors.Is(err, ErrNoOpenSession) {
+			// Offline: there is nothing to disconnect, which is the outcome
+			// wanted. Done rather than dead-lettered (ErrNoOpenSession says
+			// what the dead letter cost).
+			log.Debug().Int("subscriber_id", p.SubscriberID).Msg("pod: no open session; nothing to disconnect")
+			return nil
+		}
 		if err != nil {
-			// No live session means there is nothing left to disconnect.
-			// Retrying cannot change that, so the task should not be retried.
-			return fmt.Errorf("pod: get NAS session for sub %d: %w: %w", p.SubscriberID, err, jobqueue.ErrSkipRetry)
+			// The lookup failed, and the session may well be up: retried,
+			// like a NAS that did not answer.
+			return fmt.Errorf("pod: get NAS session for sub %d: %w", p.SubscriberID, err)
 		}
 	}
 

@@ -135,8 +135,8 @@ func (d *Dispatcher) Dispatch(ctx context.Context, task NotificationTask) error 
 // Deliberately not an error: most subscribers will never install the app or
 // supply an address, so returning one would push an ordinary state into
 // the queue's retry-and-dead-letter path for a condition no retry can fix. This
-// is the same judgment PoDHandler makes with ErrSkipRetry when a subscriber has
-// no live session.
+// is the same judgment PoDHandler and CoAHandler make when a subscriber has no
+// open session (fup.ErrNoOpenSession).
 func (d *Dispatcher) recordUnreachable(ctx context.Context, task NotificationTask, reason string) error {
 	log.Info().
 		Int("subscriber_id", task.SubscriberID).

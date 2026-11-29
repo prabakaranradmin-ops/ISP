@@ -376,6 +376,17 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **A disconnect or CoA for an offline subscriber is done, not a page
+  (2026-11-29).** Both handlers answered "no open session" with
+  `jobqueue.ErrSkipRetry`, which the queue dead-letters, and the dead-letter
+  monitor pages on any dead network command. The dunning scanner queues a
+  disconnect for every subscriber it hard-suspends whether or not they are
+  online, so suspending an offline one paged the operator (shown through the
+  real queue, handlers and store before the fix: both tasks dead). The same
+  branch caught every lookup error, so a database blip dropped a real
+  disconnect unretried. Now `db.FUPStore` wraps `fup.ErrNoOpenSession`,
+  which is done; any other lookup error is retried; and a CoA whose every
+  session the NAS reports gone is done too.
 - **A status or plan change reaches a session the live cache has lost
   (2026-11-29).** PATCH and bulk status changes, IP-pool moves, approved
   terminations and both plan-change paths (the API's and a renewal's)

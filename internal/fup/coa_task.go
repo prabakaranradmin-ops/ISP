@@ -100,6 +100,18 @@ func closeIfGone(ctx context.Context, db any, s NASSession, err error) {
 // outcome that was wanted.
 var ErrSessionNotFound = errors.New("fup: the NAS has no such session")
 
+// ErrNoOpenSession reports that session history has no session open for the
+// subscriber, so a CoA or disconnect has nothing to reach. A CoAQuerier
+// wraps it (db.FUPStore does) so the handlers can tell an offline
+// subscriber, which is done, from a lookup that failed, which is retried.
+//
+// Both were one outcome, a skipped retry, which the queue dead-letters, and
+// the dead-letter monitor pages on any dead network command. The dunning
+// scanner queues a disconnect for every subscriber it hard-suspends, online
+// or not, so suspending one who was offline paged the operator; and a
+// database blip during a real disconnect dropped it unretried.
+var ErrNoOpenSession = errors.New("fup: the subscriber has no open session")
+
 // subscriberSessions resolves a subscriber's live sessions, the rate a CoA
 // should carry and their plan, fresh at execution time.
 //
@@ -189,6 +201,12 @@ func (h *CoAHandler) ProcessTask(ctx context.Context, t *jobqueue.Task) error {
 	}
 
 	sessions, rateLimit, planID, err := subscriberSessions(ctx, h.db, p.SubscriberID)
+	if errors.Is(err, ErrNoOpenSession) {
+		// Offline: nothing to re-rate, and their next login gets the new
+		// rate anyway. Done rather than dead-lettered (ErrNoOpenSession).
+		log.Debug().Int("subscriber_id", p.SubscriberID).Msg("coa: no open session; nothing to re-rate")
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("coa: get NAS session for sub %d: %w", p.SubscriberID, err)
 	}
@@ -212,8 +230,9 @@ func (h *CoAHandler) ProcessTask(ctx context.Context, t *jobqueue.Task) error {
 		return errors.Join(errs...)
 	}
 	if gone == len(sessions) {
-		// Every session had already ended: retrying cannot change that.
-		return fmt.Errorf("coa: sub %d: %w: %w", p.SubscriberID, ErrSessionNotFound, jobqueue.ErrSkipRetry)
+		// Every session had already ended, and closeIfGone has closed their
+		// rows: there is nothing left to re-rate, which makes the task done.
+		log.Debug().Int("subscriber_id", p.SubscriberID).Msg("coa: every session had ended; nothing to re-rate")
 	}
 	return nil
 }

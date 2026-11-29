@@ -230,8 +230,10 @@ func (s *FUPStore) GetSubscriberNASSession(ctx context.Context, subscriberID int
 	if isNoRows(err) {
 		// No live session: the subscriber disconnected before the CoA task ran.
 		// Retrying cannot help, so this is reported as not-found rather than a
-		// transient failure.
-		return "", "", "", 0, fmt.Errorf("db: no active session for subscriber %d: %w", subscriberID, ErrNotFound)
+		// transient failure, and as fup.ErrNoOpenSession, which is how the
+		// CoA and disconnect handlers tell it from one.
+		return "", "", "", 0, fmt.Errorf("db: no active session for subscriber %d: %w: %w",
+			subscriberID, ErrNotFound, fup.ErrNoOpenSession)
 	}
 	if err != nil {
 		return "", "", "", 0, fmt.Errorf("db: get NAS session for subscriber %d: %w", subscriberID, err)

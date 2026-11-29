@@ -59,16 +59,15 @@ func TestFR_BIL_004_TheDisconnectClearsTheAuthCacheFirst(t *testing.T) {
 }
 
 // With nobody online the cache is still cleared: a redial already in flight
-// should read the new status, and the task is still not retried.
+// should read the new status, and the task is done.
 func TestFR_BIL_004_NoLiveSessionStillClearsTheCache(t *testing.T) {
 	cache := &sequencedCache{nasSaw: make(chan struct{})}
 	h := NewPoDHandler(&itNoSessionDB{}, []byte("pod-secret"))
 	h.SetSubscriberCache(cache)
 
 	payload, _ := json.Marshal(PoDPayload{SubscriberID: 31, Username: "offline@isp"})
-	err := h.ProcessTask(context.Background(), jobqueue.NewTask(TaskTypePoD, payload))
-	if !errorIsSkipRetry(err) {
-		t.Errorf("no session: %v, want a skip-retry", err)
+	if err := h.ProcessTask(context.Background(), jobqueue.NewTask(TaskTypePoD, payload)); err != nil {
+		t.Errorf("no session: %v, want done", err)
 	}
 	if len(cache.cleared) != 1 {
 		t.Errorf("cache cleared %v", cache.cleared)

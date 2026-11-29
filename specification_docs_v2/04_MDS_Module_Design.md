@@ -1109,8 +1109,10 @@ with no email address, or no registered push token, is a normal state — most
 subscribers will never install the app. Returning an error would send the
 task into retry-and-dead-letter for a condition retrying cannot fix,
 so these are written to `notification_log` as `failed` with a reason and
-return nil. This is the same judgment `PoDHandler` makes with
-`asynq.SkipRetry` for a subscriber with no live session.
+return nil. This is the same judgment `PoDHandler` and `CoAHandler` make
+for a subscriber with no open session (`fup.ErrNoOpenSession`): done, not
+dead-lettered. Until 2026-11-29 they skipped retry instead, which the queue
+dead-letters and the dead-letter monitor pages on.
 
 **Push tokens are a table, not a column.** `subscriber_push_tokens` carries
 `(subscriber_id, token, platform)` with the token unique — one subscriber can

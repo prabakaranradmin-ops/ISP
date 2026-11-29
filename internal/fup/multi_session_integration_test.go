@@ -194,7 +194,9 @@ func TestFR_FUP_002_AThrottleReachesEverySessionTheSubscriberHolds(t *testing.T)
 }
 
 // RFC 5176 Error-Cause 503: the NAS has no such session. For a disconnect
-// that is done; for a CoA it is not worth retrying. A plain NAK still is.
+// that is done; for a CoA there is nothing left to re-rate, which is done
+// too, and not a dead letter for the monitor to page on. A plain NAK is a
+// failure, and retried.
 func TestFR_NET_002_ASessionAlreadyGoneIsNotRetriedForever(t *testing.T) {
 	secret := []byte("pod-secret")
 	p, _ := startRecordingNAS(t, secret, radius.CodeDisconnectNAK, rfc3576.ErrorCause_Value_SessionContextNotFound)
@@ -207,16 +209,15 @@ func TestFR_NET_002_ASessionAlreadyGoneIsNotRetriedForever(t *testing.T) {
 	p, _ = startRecordingNAS(t, secret, radius.CodeCoANAK, rfc3576.ErrorCause_Value_SessionContextNotFound)
 	c := NewCoAHandler(&multiDB{sessions: sessionsOn(1)}, secret)
 	c.SetPort(p)
-	err := c.ProcessTask(context.Background(), coaTask(t, 42))
-	if !errors.Is(err, ErrSessionNotFound) || !errorIsSkipRetry(err) {
-		t.Errorf("a CoA to a gone session: %v, want ErrSessionNotFound and no retry", err)
+	if err := c.ProcessTask(context.Background(), coaTask(t, 42)); err != nil {
+		t.Errorf("a CoA to a gone session: %v, want done", err)
 	}
 
 	// Any other NAK is a failure, and is retried.
 	p, _ = startRecordingNAS(t, secret, radius.CodeDisconnectNAK, rfc3576.ErrorCause_Value_AdministrativelyProhibited)
 	h = NewPoDHandler(&multiDB{sessions: sessionsOn(1)}, secret)
 	h.SetPort(p)
-	err = h.ProcessTask(context.Background(), podTask(t, 43))
+	err := h.ProcessTask(context.Background(), podTask(t, 43))
 	if err == nil || errorIsSkipRetry(err) || errors.Is(err, ErrSessionNotFound) {
 		t.Errorf("a refused disconnect: %v, want a retried failure", err)
 	}

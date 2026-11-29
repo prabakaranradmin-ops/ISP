@@ -387,8 +387,9 @@ func DunningDisconnectTaskID(subscriberID int, entered DunningState, planExpiry,
 // handler clears it again at the moment it sends.
 //
 // The disconnect names the subscriber, not a session: the PoD handler looks
-// up whatever session is live when it runs and skips without retrying when
-// there is none. Failures are logged and counted, never returned — the
+// up whatever session is live when it runs, and is done when there is none
+// (fup.ErrNoOpenSession), so suspending an offline subscriber costs one task
+// and pages nobody. Failures are logged and counted, never returned — the
 // stage change has committed and the notice should still go.
 func (s *DunningScanner) endSession(ctx context.Context, c DunningCandidate, entered DunningState, now time.Time) {
 	if s.subCache != nil {

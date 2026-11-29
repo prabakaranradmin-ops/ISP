@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"sync"
@@ -691,34 +692,63 @@ func TestFR_NET_002_PoDTask_RetriesOnNAK(t *testing.T) {
 	}
 }
 
-// TestFR_NET_002_PoDTask_NoLiveSessionSkipsRetry verifies that a subscriber with no open
-// session (already disconnected, or the task ran very late) is not retried:
-// there is nothing left to disconnect, so retrying can never succeed.
+// TestFR_NET_002_PoDTask_NoLiveSessionIsDone verifies that a subscriber with
+// no open session (already disconnected, or the task ran very late) is done:
+// there is nothing left to disconnect, which is the outcome wanted.
+//
+// It used to skip retry, which the queue dead-letters, and the dead-letter
+// monitor pages on every dead network command (ErrNoOpenSession).
 //
 // FR-NET-002
-func TestFR_NET_002_PoDTask_NoLiveSessionSkipsRetry(t *testing.T) {
-	handler := NewPoDHandler(&itNoSessionDB{}, []byte("pod-secret"))
-
+func TestFR_NET_002_PoDTask_NoLiveSessionIsDone(t *testing.T) {
 	payload, _ := json.Marshal(PoDPayload{SubscriberID: 22})
-	err := handler.ProcessTask(context.Background(), jobqueue.NewTask(TaskTypePoD, payload))
-
-	if err == nil {
-		t.Fatal("expected an error when there is no live session")
+	if err := NewPoDHandler(&itNoSessionDB{}, []byte("pod-secret")).
+		ProcessTask(context.Background(), jobqueue.NewTask(TaskTypePoD, payload)); err != nil {
+		t.Errorf("a disconnect with nobody online: %v, want done", err)
 	}
-	if !errorIsSkipRetry(err) {
-		t.Errorf("a missing session must wrap jobqueue.ErrSkipRetry, got: %v", err)
+	payload, _ = json.Marshal(CoAPayload{SubscriberID: 22})
+	if err := NewCoAHandler(&itNoSessionDB{}, []byte("coa-secret")).
+		ProcessTask(context.Background(), jobqueue.NewTask(TaskTypeCoA, payload)); err != nil {
+		t.Errorf("a CoA with nobody online: %v, want done", err)
 	}
 }
 
-// itNoSessionDB reports every subscriber as having no live session.
-// Not internal/db.ErrNotFound: this package cannot import internal/db without
-// creating an import cycle, since internal/db already depends on this
-// package's CoAQuerier interface. Any error works — PoDHandler only cares
-// that GetSubscriberNASSession failed, not which sentinel it returned.
+// A lookup that fails is not "nobody online": the session may be up, and
+// the task is retried like one whose NAS did not answer. It used to skip
+// retry on any lookup error, so a database blip dropped a suspension's
+// disconnect for good.
+//
+// FR-NET-002
+func TestFR_NET_002_AFailedSessionLookupIsRetried(t *testing.T) {
+	payload, _ := json.Marshal(PoDPayload{SubscriberID: 23})
+	err := NewPoDHandler(itFailingSessionDB{}, []byte("pod-secret")).
+		ProcessTask(context.Background(), jobqueue.NewTask(TaskTypePoD, payload))
+	if err == nil || errorIsSkipRetry(err) {
+		t.Errorf("a disconnect whose lookup failed: %v, want a retried failure", err)
+	}
+	payload, _ = json.Marshal(CoAPayload{SubscriberID: 23})
+	err = NewCoAHandler(itFailingSessionDB{}, []byte("coa-secret")).
+		ProcessTask(context.Background(), jobqueue.NewTask(TaskTypeCoA, payload))
+	if err == nil || errorIsSkipRetry(err) {
+		t.Errorf("a CoA whose lookup failed: %v, want a retried failure", err)
+	}
+}
+
+// itNoSessionDB reports every subscriber as having no open session, the way
+// db.FUPStore does: wrapping ErrNoOpenSession. (Not internal/db.ErrNotFound:
+// this package cannot import internal/db without creating an import cycle,
+// since internal/db already depends on this package's CoAQuerier interface.)
 type itNoSessionDB struct{}
 
 func (itNoSessionDB) GetSubscriberNASSession(context.Context, int) (string, string, string, int, error) {
-	return "", "", "", 0, errors.New("no active session")
+	return "", "", "", 0, fmt.Errorf("no active session: %w", ErrNoOpenSession)
+}
+
+// itFailingSessionDB cannot read session history at all.
+type itFailingSessionDB struct{}
+
+func (itFailingSessionDB) GetSubscriberNASSession(context.Context, int) (string, string, string, int, error) {
+	return "", "", "", 0, errors.New("db: connection reset by peer")
 }
 
 // ── INT-FUP-004 ─────────────────────────────────────────────────────────────
