@@ -129,7 +129,7 @@ func (s *SessionStore) Put(ctx context.Context, sess radius.LiveSession) error {
 			(subscriber_id, session_id, nas_ip, assigned_ip, bytes_in, bytes_out,
 			 bytes_total, speed_profile, fup_throttled, device_mac, mab,
 			 started_at, updated_at)
-		VALUES ($1, $2, $3, $4, 0, 0, $5, $6, $7, $8, $9, now(), now())
+		VALUES ($1, $2, $3, $4, 0, 0, $5, $6, $7, $8, $9, COALESCE($10, now()), now())
 		ON CONFLICT (nas_ip, session_id) DO UPDATE SET
 			subscriber_id = EXCLUDED.subscriber_id,
 			assigned_ip = EXCLUDED.assigned_ip, bytes_in = 0, bytes_out = 0,
@@ -137,9 +137,13 @@ func (s *SessionStore) Put(ctx context.Context, sess radius.LiveSession) error {
 			speed_profile = EXCLUDED.speed_profile, fup_throttled = EXCLUDED.fup_throttled,
 			device_mac = EXCLUDED.device_mac, mab = EXCLUDED.mab,
 			started_at = EXCLUDED.started_at, updated_at = now()`
+	var startedAt *time.Time // nil: now, as at Accounting-Start
+	if !sess.StartedAt.IsZero() {
+		startedAt = &sess.StartedAt
+	}
 	if _, err := s.pool.Exec(ctx, q, sess.SubscriberID, sess.SessionID, sess.NasIP,
 		sess.AssignedIP, sess.BytesTotal, sess.SpeedProfile, sess.FUPThrottled,
-		sess.DeviceMAC, sess.MAB); err != nil {
+		sess.DeviceMAC, sess.MAB, startedAt); err != nil {
 		return fmt.Errorf("cache: store session for subscriber %d: %w", sess.SubscriberID, err)
 	}
 	return nil
@@ -152,15 +156,19 @@ func (s *SessionStore) Put(ctx context.Context, sess radius.LiveSession) error {
 // carrying that correlation in Go. The NAS is part of the match because the
 // session id alone is not unique (radius.SessionRef): another NAS's session
 // with the same id would otherwise overwrite this subscriber's row.
-func (s *SessionStore) UpdateOctets(ctx context.Context, ref radius.SessionRef, inputOctets, outputOctets int64) error {
+//
+// It reports whether a row was found: one the staleness sweep removed, or a
+// restore lost, while its session ran on is put back by the daemon.
+func (s *SessionStore) UpdateOctets(ctx context.Context, ref radius.SessionRef, inputOctets, outputOctets int64) (bool, error) {
 	const q = `
 		UPDATE live_sessions
 		SET bytes_in = $4, bytes_out = $5, bytes_total = bytes_total, updated_at = now()
 		WHERE ` + liveSessionRef
-	if _, err := s.pool.Exec(ctx, q, ref.SessionID, ref.NASIP, ref.Username, inputOctets, outputOctets); err != nil {
-		return fmt.Errorf("cache: update session octets for %q: %w", ref.SessionID, err)
+	tag, err := s.pool.Exec(ctx, q, ref.SessionID, ref.NASIP, ref.Username, inputOctets, outputOctets)
+	if err != nil {
+		return false, fmt.Errorf("cache: update session octets for %q: %w", ref.SessionID, err)
 	}
-	return nil
+	return tag.RowsAffected() > 0, nil
 }
 
 // liveSessionRef selects the row a radius.SessionRef names, with $1 the

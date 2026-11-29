@@ -376,6 +376,16 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **An Interim-Update puts back a live row that was lost (2026-11-29).**
+  Only an Accounting-Start ever wrote a `live_sessions` row. One removed by
+  the staleness sweep after 30 minutes without updates (a backhaul outage,
+  radiusd or PostgreSQL down that long), lost to a restore, or never
+  written because the write at Start failed stayed gone while the session
+  ran on. The subscriber read as offline on every screen until they
+  reconnected, though the restore runbook said rows rebuild by themselves.
+  Now an Interim-Update that matches an open history row and no live row
+  rebuilds it as Start would, dated from Acct-Session-Time
+  (`radius_live_sessions_restored_total`).
 - **A disconnect or CoA for an offline subscriber is done, not a page
   (2026-11-29).** Both handlers answered "no open session" with
   `jobqueue.ErrSkipRetry`, which the queue dead-letters, and the dead-letter

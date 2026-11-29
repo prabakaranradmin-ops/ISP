@@ -205,6 +205,7 @@ type acctOpts struct {
 	OmitSessionID   bool
 	CallingStation  string
 	DelaySeconds    uint32
+	SessionSeconds  uint32
 }
 
 func acctRequest(t *testing.T, o acctOpts) *radius.Request {
@@ -281,6 +282,11 @@ func acctRequest(t *testing.T, o acctOpts) *radius.Request {
 	if o.DelaySeconds > 0 {
 		if err := rfc2866.AcctDelayTime_Set(pkt, rfc2866.AcctDelayTime(o.DelaySeconds)); err != nil {
 			t.Fatalf("set Acct-Delay-Time: %v", err)
+		}
+	}
+	if o.SessionSeconds > 0 {
+		if err := rfc2866.AcctSessionTime_Set(pkt, rfc2866.AcctSessionTime(o.SessionSeconds)); err != nil {
+			t.Fatalf("set Acct-Session-Time: %v", err)
 		}
 	}
 
@@ -485,20 +491,34 @@ func TestFR_HSP_002_EachSessionRecordsItsDevice(t *testing.T) {
 	}
 }
 
-// acctLiveRecorder records what the daemon writes to the live-session cache.
+// acctLiveRecorder records what the daemon writes to the live-session
+// cache, and holds a row for each session Put, as the table does.
 type acctLiveRecorder struct {
-	mu   sync.Mutex
-	puts []LiveSession
+	mu      sync.Mutex
+	puts    []LiveSession
+	updates []acctOctetCall
+	rows    map[string]bool
 }
+
+func liveKey(nas, sid string) string { return nas + "/" + sid }
 
 func (l *acctLiveRecorder) Put(_ context.Context, s LiveSession) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.puts = append(l.puts, s)
+	if l.rows == nil {
+		l.rows = map[string]bool{}
+	}
+	l.rows[liveKey(s.NasIP, s.SessionID)] = true
 	return nil
 }
 
-func (l *acctLiveRecorder) UpdateOctets(context.Context, SessionRef, int64, int64) error { return nil }
+func (l *acctLiveRecorder) UpdateOctets(_ context.Context, ref SessionRef, in, out int64) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.updates = append(l.updates, acctOctetCall{SessionID: ref.SessionID, In: in, Out: out})
+	return l.rows[liveKey(ref.NASIP, ref.SessionID)], nil
+}
 
 func (l *acctLiveRecorder) DeleteBySessionID(context.Context, SessionRef) error { return nil }
 
@@ -506,6 +526,68 @@ func (l *acctLiveRecorder) snapshot() []LiveSession {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]LiveSession(nil), l.puts...)
+}
+
+func (l *acctLiveRecorder) updateCalls() []acctOctetCall {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]acctOctetCall(nil), l.updates...)
+}
+
+// An Interim-Update for a session history has open, and the live table has
+// lost, puts its row back: nothing else would until the subscriber
+// reconnected, and until then they read as offline everywhere. Dated from
+// Acct-Session-Time, and carrying the update's own counters.
+func TestFR_AAA_003_AnInterimUpdatePutsBackALostLiveSession(t *testing.T) {
+	store := &acctRecorder{matched: true}
+	d := acctDaemon(t, store)
+	live := &acctLiveRecorder{}
+	d.SetLiveSessionStore(live)
+	ctx := context.Background()
+	before := acctCounter(t, radiusLiveSessionsRestored)
+
+	interim := acctOpts{SessionID: "lost", Username: "pppoe@isp", Status: rfc2866.AcctStatusType_Value_InterimUpdate,
+		NASIP: "10.0.0.1", FramedIP: "100.64.0.9", CallingStation: "D4:CA:6D:01:02:03",
+		InputOctets: 500, OutputOctets: 600, SessionSeconds: 7200}
+	d.handleAccounting(ctx, &acctWriter{}, acctRequest(t, interim))
+
+	puts := live.snapshot()
+	if len(puts) != 1 {
+		t.Fatalf("%d live rows put back, want 1", len(puts))
+	}
+	p := puts[0]
+	if p.SubscriberID != 42 || p.SessionID != "lost" || p.NasIP != "10.0.0.1" ||
+		p.AssignedIP != "100.64.0.9" || p.DeviceMAC != "D4:CA:6D:01:02:03" {
+		t.Errorf("restored row %+v", p)
+	}
+	if age := time.Since(p.StartedAt); age < 2*time.Hour-time.Minute || age > 2*time.Hour+time.Minute {
+		t.Errorf("restored row started %v ago, want the session's own two hours", age)
+	}
+	ups := live.updateCalls()
+	if len(ups) != 2 || ups[1].In != 500 || ups[1].Out != 600 {
+		t.Errorf("updates %+v; the restored row must carry the record's counters", ups)
+	}
+	if got := acctCounter(t, radiusLiveSessionsRestored); got != before+1 {
+		t.Errorf("radius_live_sessions_restored_total +%v, want +1", got-before)
+	}
+
+	// The next update finds the row, and puts nothing back.
+	interim.InputOctets, interim.OutputOctets = 700, 800
+	d.handleAccounting(ctx, &acctWriter{}, acctRequest(t, interim))
+	if n := len(live.snapshot()); n != 1 {
+		t.Errorf("%d rows put back after the row existed again, want still 1", n)
+	}
+
+	// A session history does not have open is not put back: it may be one
+	// this system never authorised.
+	other := acctDaemon(t, &acctRecorder{matched: false})
+	otherLive := &acctLiveRecorder{}
+	other.SetLiveSessionStore(otherLive)
+	interim.SessionID = "unknown"
+	other.handleAccounting(ctx, &acctWriter{}, acctRequest(t, interim))
+	if n := len(otherLive.snapshot()); n != 0 {
+		t.Errorf("a session with no open history row was given a live row")
+	}
 }
 
 // acctGrantMeter records voucher-session metering.

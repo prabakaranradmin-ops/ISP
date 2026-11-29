@@ -302,8 +302,10 @@ func (d *RadiusDaemon) SetNASResolver(r *nas.Resolver) {
 // so radius importing cache back would cycle.
 type LiveSessionWriter interface {
 	Put(ctx context.Context, sess LiveSession) error
-	// Matched as AccountingStore matches; see SessionRef.
-	UpdateOctets(ctx context.Context, ref SessionRef, inputOctets, outputOctets int64) error
+	// Matched as AccountingStore matches; see SessionRef. Reports whether
+	// a row was found, so a missing one can be put back
+	// (RadiusDaemon.restoreLiveSession).
+	UpdateOctets(ctx context.Context, ref SessionRef, inputOctets, outputOctets int64) (bool, error)
 	DeleteBySessionID(ctx context.Context, ref SessionRef) error
 }
 
@@ -324,6 +326,9 @@ type LiveSession struct {
 	// redialling after its Accounting-Stop was lost.
 	DeviceMAC string
 	MAB       bool
+	// StartedAt is when the session began, for a row put back by an
+	// Interim-Update; zero, as at Accounting-Start, means now.
+	StartedAt time.Time
 }
 
 // SetVerifierPersistence enables the fast-verifier cache's L2 tier

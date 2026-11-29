@@ -46,6 +46,10 @@ var (
 		Name: "radius_acct_nas_restart_sessions_closed_total",
 		Help: "Sessions closed because their NAS sent Accounting-On or Accounting-Off",
 	})
+	radiusLiveSessionsRestored = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "radius_live_sessions_restored_total",
+		Help: "Live-session rows put back by an Interim-Update for a session open in history",
+	})
 )
 
 // NASRestartCloser closes the sessions a NAS held when it restarted.
@@ -226,7 +230,7 @@ func (d *RadiusDaemon) handleAccounting(ctx context.Context, w radius.ResponseWr
 	case rfc2866.AcctStatusType_Value_Start:
 		d.acctStart(ctx, r, sessionID, status)
 	case rfc2866.AcctStatusType_Value_InterimUpdate:
-		d.acctUpdate(ctx, ref, status, inputOctets, outputOctets)
+		d.acctUpdate(ctx, r, ref, status, inputOctets, outputOctets)
 	case rfc2866.AcctStatusType_Value_Stop:
 		d.acctStop(ctx, r, ref, status, inputOctets, outputOctets)
 	default:
@@ -306,17 +310,7 @@ func (d *RadiusDaemon) acctStart(ctx context.Context, r *radius.Request, session
 		return
 	}
 
-	nasIP, assignedIP := accountingNASIP(r), framedIP(r.Packet)
-	start := SessionStart{
-		SubscriberID: sub.ID, SessionID: sessionID, NASIP: nasIP,
-		AssignedIP: assignedIP, IPv6Prefix: framedIPv6Prefix(r.Packet),
-		DeviceMAC: requestDeviceMAC(r),
-	}
-	if mabMAC != "" {
-		// The MAC that authenticated is the device, whatever else the NAS
-		// put in Calling-Station-Id.
-		start.DeviceMAC, start.MAB = mabMAC, true
-	}
+	start := sessionStart(r, sub, mabMAC, sessionID)
 	if err := d.acctDB.OpenSession(ctx, start); err != nil {
 		radiusAcctProcessed.WithLabelValues(status, "error").Inc()
 		log.Error().Err(err).Str("session_id", sessionID).Int("subscriber_id", sub.ID).
@@ -330,25 +324,47 @@ func (d *RadiusDaemon) acctStart(ctx context.Context, r *radius.Request, session
 	// record of truth — a failure here is logged, not retried or treated as
 	// the accounting request failing.
 	if d.liveSessions != nil {
-		const bytesPerGB = 1024 * 1024 * 1024
-		err := d.liveSessions.Put(ctx, LiveSession{
-			SessionID:    sessionID,
-			SubscriberID: sub.ID,
-			NasIP:        nasIP,
-			AssignedIP:   assignedIP,
-			BytesTotal:   int64(sub.VolumeGB) * bytesPerGB,
-			SpeedProfile: sub.RateLimitStr,
-			FUPThrottled: sub.FUPActive,
-			DeviceMAC:    start.DeviceMAC,
-			MAB:          start.MAB,
-		})
-		if err != nil {
+		if err := d.liveSessions.Put(ctx, liveSession(sub, start, time.Time{})); err != nil {
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session tracking failed")
 		}
 	}
 }
 
-func (d *RadiusDaemon) acctUpdate(ctx context.Context, ref SessionRef, status string, in, out int64) {
+// sessionStart is what an Accounting-Start, or an Interim-Update restoring a
+// live row, says about the session.
+func sessionStart(r *radius.Request, sub *Subscriber, mabMAC, sessionID string) SessionStart {
+	start := SessionStart{
+		SubscriberID: sub.ID, SessionID: sessionID, NASIP: accountingNASIP(r),
+		AssignedIP: framedIP(r.Packet), IPv6Prefix: framedIPv6Prefix(r.Packet),
+		DeviceMAC: requestDeviceMAC(r),
+	}
+	if mabMAC != "" {
+		// The MAC that authenticated is the device, whatever else the NAS
+		// put in Calling-Station-Id.
+		start.DeviceMAC, start.MAB = mabMAC, true
+	}
+	return start
+}
+
+// liveSession is the live-session row for a session; a zero startedAt means
+// now.
+func liveSession(sub *Subscriber, start SessionStart, startedAt time.Time) LiveSession {
+	const bytesPerGB = 1024 * 1024 * 1024
+	return LiveSession{
+		SessionID:    start.SessionID,
+		SubscriberID: sub.ID,
+		NasIP:        start.NASIP,
+		AssignedIP:   start.AssignedIP,
+		BytesTotal:   int64(sub.VolumeGB) * bytesPerGB,
+		SpeedProfile: sub.RateLimitStr,
+		FUPThrottled: sub.FUPActive,
+		DeviceMAC:    start.DeviceMAC,
+		MAB:          start.MAB,
+		StartedAt:    startedAt,
+	}
+}
+
+func (d *RadiusDaemon) acctUpdate(ctx context.Context, r *radius.Request, ref SessionRef, status string, in, out int64) {
 	sessionID := ref.SessionID
 	matched, err := d.acctDB.UpdateSessionOctets(ctx, ref, in, out)
 	if err != nil {
@@ -364,10 +380,48 @@ func (d *RadiusDaemon) acctUpdate(ctx context.Context, ref SessionRef, status st
 	radiusAcctProcessed.WithLabelValues(status, "persisted").Inc()
 
 	if d.liveSessions != nil {
-		if err := d.liveSessions.UpdateOctets(ctx, ref, in, out); err != nil {
+		found, err := d.liveSessions.UpdateOctets(ctx, ref, in, out)
+		if err != nil {
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session update failed")
+			return
+		}
+		if !found {
+			d.restoreLiveSession(ctx, r, ref, in, out)
 		}
 	}
+}
+
+// restoreLiveSession puts back the live row of a session that session
+// history has open (the Interim-Update matched it) and the live table does
+// not.
+//
+// Nothing else would: a row is only ever written at Accounting-Start. One
+// goes missing while its session runs on when the staleness sweep removes it
+// after 30 minutes without updates (a backhaul outage between a NAS and this
+// server, or radiusd or PostgreSQL down that long), when a restore brings
+// back an older table, or when the write at Start failed. The subscriber
+// then read as offline on the dashboard, the directory, the Sessions screen
+// and the portal until they reconnected, which on always-on PPPoE can be
+// weeks. The row is rebuilt as Start builds it, dated from Acct-Session-Time
+// when the NAS sends one.
+func (d *RadiusDaemon) restoreLiveSession(ctx context.Context, r *radius.Request, ref SessionRef, in, out int64) {
+	sub, mabMAC, ok := d.resolveAccountingSubscriber(ctx, r)
+	if !ok {
+		return
+	}
+	startedAt := time.Time{}
+	if secs, err := rfc2866.AcctSessionTime_Lookup(r.Packet); err == nil {
+		startedAt = time.Now().Add(-time.Duration(secs) * time.Second)
+	}
+	if err := d.liveSessions.Put(ctx, liveSession(sub, sessionStart(r, sub, mabMAC, ref.SessionID), startedAt)); err != nil {
+		log.Warn().Err(err).Str("session_id", ref.SessionID).Msg("radius: live session restore failed")
+		return
+	}
+	if _, err := d.liveSessions.UpdateOctets(ctx, ref, in, out); err != nil {
+		log.Warn().Err(err).Str("session_id", ref.SessionID).Msg("radius: live session restore failed")
+		return
+	}
+	radiusLiveSessionsRestored.Inc()
 }
 
 func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, ref SessionRef, status string, in, out int64) {

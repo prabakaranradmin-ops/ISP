@@ -669,12 +669,15 @@ above covers, so it comes back with the database.
 
 It also does not *need* restoring to be correct. The table is a read surface
 for the health endpoint and the portal's usage panel, not the accounting
-record of truth — that is `subscriber_session_history`. Rows are rebuilt by
-the next Accounting-Interim-Update each live session sends (every few
-minutes), and a stale row is reclaimed by the staleness sweeper after
+record of truth — that is `subscriber_session_history`. A session open in
+history whose row is missing gets it back from its next
+Accounting-Interim-Update (every 5 minutes; `radius_live_sessions_restored_total`
+counts them), and a stale row is reclaimed by the staleness sweeper after
 `SessionTTL` (30 minutes). After a restore, expect the portal to briefly
 report subscribers as offline who are in fact online; it self-corrects on the
-next accounting round without operator action.
+next accounting round without operator action. (Until 2026-11-29 nothing
+rebuilt a row: only an Accounting-Start wrote one, and a subscriber whose
+row was lost stayed offline on every screen until they reconnected.)
 
 ---
 
