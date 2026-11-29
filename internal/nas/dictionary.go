@@ -88,8 +88,10 @@ var standardAttributes = []AttributeDef{
 	},
 	{
 		Name: "Acct-Interim-Interval", Kind: KindUint32, Standard: 85,
-		Help: "Seconds between interim accounting updates. Lower means fresher usage figures " +
-			"and more RADIUS traffic; below 60 is rarely worth it.",
+		Help: "Seconds between interim accounting updates. Every login is sent 300 unless the " +
+			"plan sets this; keep it well under 1800, or a session reads as offline between " +
+			"updates. Lower means fresher usage figures and more RADIUS traffic; RFC 2869 " +
+			"forbids anything below 60.",
 	},
 	{
 		Name: "Framed-MTU", Kind: KindUint32, Standard: 12,

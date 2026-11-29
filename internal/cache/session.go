@@ -31,8 +31,9 @@ import (
 )
 
 // SessionTTL bounds how long a session record is treated as live without an
-// accounting update. Interim-Updates arrive every 5 minutes, so a record
-// older than this belongs to a session whose Accounting-Stop was lost.
+// accounting update. Every Access-Accept asks for an Interim-Update every
+// radius.AcctInterimInterval (5 minutes), so a record older than this
+// belongs to a session whose Accounting-Stop was lost.
 const SessionTTL = 30 * time.Minute
 
 // Session is the stored representation of a live RADIUS session.

@@ -376,6 +376,19 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **Every Access-Accept now asks for interim accounting (2026-11-29).**
+  Nothing did before, and a MikroTik set up as the integration guide said
+  sends none: `/ppp aaa interim-update` defaults to `0s`, and a hotspot
+  profile's `radius-interim-update` defaults to `received` (MikroTik's
+  manual, RouterOS 7.25). Every session then reported usage only when it
+  ended. Fair use never saw an always-on line's traffic until it dropped,
+  and every live session read as offline 30 minutes in, which is also when
+  a suspension stopped sending its disconnect. The Accept now carries
+  `Acct-Interim-Interval` 300 (`radius.AcctInterimInterval`) unless the
+  plan sets its own. **Not verified on hardware.** Sessions that
+  authenticated before the deploy keep their old terms until they
+  reconnect. After deploying, watch `radius_acct_processed_total{status="interim"}`
+  rise; if it does not, check `/ppp aaa print` on a router.
 - **A subscriber on two connections stays online when one ends (2026-11-29,
   migration 078).** `live_sessions` was keyed on the subscriber, so their
   second connection's Start overwrote the first's row and its Stop deleted

@@ -11,6 +11,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"layeh.com/radius"
 	"layeh.com/radius/rfc2865"
+	"layeh.com/radius/rfc2869"
 
 	"github.com/maaransoft/isp-bss-oss/internal/nas"
 )
@@ -240,8 +241,34 @@ func (d *RadiusDaemon) applyRateLimit(resp *radius.Packet, sub *Subscriber, r *r
 	for _, a := range garden {
 		resp.Add(a.Type, a.Value)
 	}
+
+	// How often the NAS reports the session's usage, unless the plan says.
+	// Added last so a plan's own Acct-Interim-Interval, added above, is the
+	// only one in the packet.
+	if _, err := rfc2869.AcctInterimInterval_Lookup(resp); err != nil {
+		_ = rfc2869.AcctInterimInterval_Set(resp, rfc2869.AcctInterimInterval(AcctInterimInterval.Seconds()))
+	}
 	return nil
 }
+
+// AcctInterimInterval is how often every Access-Accept asks the NAS to send
+// an Accounting-Interim-Update, unless the subscriber's plan sets its own
+// Acct-Interim-Interval (FR-CAT-004).
+//
+// Nothing asked before. A MikroTik set up as the integration guide says then
+// sends none: /ppp aaa interim-update defaults to 0s, and a hotspot
+// profile's radius-interim-update defaults to "received", so it sends only
+// what RADIUS asks for. Its sessions reported usage only when they ended,
+// so fair use never saw an always-on line's traffic until it dropped, and
+// every live session read as offline 30 minutes in (cache.SessionTTL),
+// which is also when a suspension stopped sending the disconnect.
+//
+// Five minutes keeps fair use within a few minutes of real usage and leaves
+// SessionTTL room for five lost updates in a row. RFC 2869 §5.16 floors the
+// value at 60 seconds and advises 600 for traffic's sake; at one small
+// datagram per session per five minutes, a deployment of this size does not
+// notice the difference, and the usage figures do.
+const AcctInterimInterval = 5 * time.Minute
 
 // applyStaticIP attaches Framed-IP-Address when the subscriber holds a
 // static address from an IP pool (FR-NET-005), so the NAS gives them that

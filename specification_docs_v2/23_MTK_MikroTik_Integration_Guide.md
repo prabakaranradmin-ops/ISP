@@ -129,12 +129,30 @@ Nothing else on the PPP side needs a profile edit for bandwidth — the
 `Mikrotik-Rate-Limit` attribute in the Access-Accept sets it per session
 (§5).
 
+Nor for accounting. `/ppp aaa` has `accounting=yes` by default, and its
+`interim-update` defaults to `0s`, which on its own means no usage reports
+until a session ends. Every Access-Accept from this stack carries
+`Acct-Interim-Interval` (300 seconds, or the plan's own value), and
+RouterOS uses that one when it is not 0. Leave `interim-update` at `0s`;
+if you do set it, keep it well under 30 minutes, or live sessions read as
+offline between reports and a suspension stops reaching them.
+
+Only sessions that authenticate after this stack started sending the
+interval carry it. A line connected before then reports usage only when it
+drops; reconnect it (`/ppp active remove [find]` in a quiet hour, or one
+at a time) to bring it in. `radius_acct_processed_total{status="interim"}`
+rising on `/metrics` is how to confirm the reports are arriving.
+
 ### 4.3 Hotspot / Wi-Fi
 
 ```
 /ip hotspot profile
 set [find] use-radius=yes
 ```
+
+Leave the profile's `radius-interim-update` at its default, `received`:
+the hotspot then reports usage as often as the Access-Accept's
+`Acct-Interim-Interval` asks, every 300 seconds unless the plan says.
 
 If this router will also do MAC-Authentication-Bypass (password-less
 reconnect for known devices), set `allow_mab: true` in §3 *and*:
