@@ -283,6 +283,7 @@ Metrics worth watching:
 | `radius_auth_duration_seconds` | Authentication latency; budget is 15 ms p99 |
 | `radius_auth_outcome_total{nas,result}` | Per-NAS accept/reject — the failure-rate alert's source |
 | `radius_acct_unmatched_total` | Accounting for sessions with no open row; rising means usage is being lost |
+| `radius_acct_nas_restart_sessions_closed_total` | Sessions closed because their NAS sent Accounting-On or -Off; a jump means a router restarted |
 | `alerts_emitted_total{alert_name}` | Every operational alert raised |
 | `document_purge_backlog` | Archives past retention not yet purged |
 | `hotspot_voucher_exhausted_total` | Vouchers ended by hitting their data cap |

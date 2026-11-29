@@ -353,6 +353,22 @@ is cheaper to decide before the console grows past 53 templates than after.
   `$(link-login-only)` so the router authenticates immediately — is the
   smoother path and is not built. Also note the walled garden must allow the
   portal host, or a client cannot reach the sign-in page at all.
+- **Live sessions are no longer closed by the hourly sweep (2026-11-29).**
+  `CloseSupersededSessions` closed a subscriber's open row whenever they had
+  a newer session on the same router. That closed the home router's live
+  session when their phone joined the same MikroTik's hotspot, and the first
+  of two paid lines when the second dialled. From then on the live session's
+  usage stopped counting (its interim updates matched nothing), throttles
+  and disconnects did not reach it, and it fell out of the connection count.
+  The sweep now needs the same device dialling the same router again; a row
+  from before migration 077 (no device) still closes on any newer login
+  there while the subscriber pays for one connection. Separately, a router's
+  Accounting-On or -Off now closes every session it held, where before every
+  subscriber on a router that lost power stayed open in history for good
+  (`radius_acct_nas_restart_sessions_closed_total`). Whether RouterOS sends
+  Accounting-On at boot is not documented by MikroTik and is untested here:
+  reboot one router and watch that counter (or `radius_acct_processed_total`
+  with status "on") before relying on it.
 - **Connection limits ship in report mode (2026-11-28, migration 077).**
   One account used to be able to run any number of PPPoE logins at once.
   Every plan now includes one connection; each unit of a recurring product
@@ -372,9 +388,12 @@ is cheaper to decide before the console grows past 53 templates than after.
   - a check that fails lets the login through
     (`radius_connection_limit_check_failed_total`), since this is a
     commercial rule;
-  - a stale open row (lost Accounting-Stop) counts until it is cleared.
-    Disconnecting it from the report clears it, because the router answers
-    "no such session" and the row is closed.
+  - a stale open row (lost Accounting-Stop) counts until it is cleared:
+    by the router restarting, if it sends Accounting-On (every session it
+    held is closed),
+    by the same device dialling the same router again (the hourly sweep), or
+    by disconnecting it from the report, since the router answers "no such
+    session" and the row is closed.
   A static address now goes to one connection only: a second line gets a
   dynamic address, and hotspot devices never get it.
 - **Soft suspension needs router rules to restrict anything (2026-11-28).**

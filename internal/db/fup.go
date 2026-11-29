@@ -355,6 +355,25 @@ func (s *FUPStore) CloseGoneSession(ctx context.Context, sessionID string) error
 	return nil
 }
 
+var _ radius.NASRestartCloser = (*FUPStore)(nil)
+
+// CloseNASSessions closes every session left open on a NAS that has sent
+// Accounting-On or -Off (radius.NASRestartCloser), as of by, the moment it
+// sent the record: the latest any of them can still have been alive. A
+// session that started after by is one the NAS granted since booting and
+// stays open. Matched on the address the sessions were recorded under,
+// which is how the restart record names its NAS too (accountingNASIP).
+func (s *FUPStore) CloseNASSessions(ctx context.Context, nasIP string, by time.Time, cause string) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE subscriber_session_history
+		   SET stop_time = $2, terminate_cause = $3
+		 WHERE nas_ip_address = $1::inet AND stop_time IS NULL AND start_time <= $2`, nasIP, by, cause)
+	if err != nil {
+		return 0, fmt.Errorf("db: close the sessions NAS %s held: %w", nasIP, err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // ListSubscriberNASSessions returns every session the subscriber has open,
 // newest first, so a CoA or a disconnect reaches all of them
 // (fup.SessionLister). GetSubscriberNASSession above stays the source of
@@ -449,23 +468,40 @@ func (s *FUPStore) OpenSession(ctx context.Context, in radius.SessionStart) erro
 // a NAS reboot, a power cut, or one dropped UDP datagram all produce it — so
 // in production these accumulate indefinitely and the over-count grows.
 //
-// The rule is deliberately conservative: a session is closed only when the
-// same subscriber has a *newer* session on the *same NAS*, which means the
-// older one demonstrably ended (a device cannot hold two concurrent PPPoE
-// sessions on one NAS). stop_time is set to the successor's start_time — the
-// latest moment the old session could still have been alive, so the closure
-// never claims more precision than is actually known.
+// The rule: a session is closed when the *same device* has since started a
+// session for the same subscriber on the *same NAS*, which means the older
+// one demonstrably ended: that is a router redialling, or a phone rejoining
+// the hotspot. stop_time is set to the successor's start_time — the latest
+// moment the old session could still have been alive, so the closure never
+// claims more precision than is actually known.
+//
+// It used to be any newer session of the subscriber's on that NAS, on the
+// premise that a subscriber holds one connection at a time there. They need
+// not: a MikroTik serves PPPoE and the hotspot from one box, so a registered
+// phone joining it closed the home router's live row, and since migration
+// 077 a subscriber can pay for a second line. Closing a live row is worse
+// than leaving a dead one: its interim updates stop matching, so its usage
+// stops counting; CoA and disconnects stop reaching it; and it drops out of
+// the connection count, so the limit stops holding.
+//
+// A row with no device (opened before migration 077, or from a NAS that
+// sends no Calling-Station-Id) cannot be matched that way. It is closed by
+// any newer password session of the subscriber's on the NAS only while they
+// pay for one connection, which is the old rule where its premise holds;
+// with more, it may be their other line, so it stays.
 //
 // Deliberately NOT closed: an open session with no successor. It may be a
 // genuinely long-running one, and there is no updated_at on this table to
 // distinguish "connected for three weeks" from "abandoned three weeks ago".
-// Closing those needs a signal this table does not carry, so they are left
-// for an operator rather than guessed at.
+// Closing those needs a signal this table does not carry: a NAS restart
+// (CloseNASSessions) or a NAS answering that it has no such session
+// (CloseGoneSession).
 func (s *FUPStore) CloseSupersededSessions(ctx context.Context) (int64, error) {
-	// The correlated subquery finds the earliest later session for the same
-	// subscriber on the same NAS. Matching on nas_ip_address as well as
-	// subscriber keeps a subscriber with two genuine concurrent lines on
-	// different NAS devices from having one closed by the other.
+	// The correlated subquery finds the earliest later session that
+	// supersedes each open one. Matching on nas_ip_address keeps a session
+	// on one NAS from being closed by the same device on another, and on
+	// mab keeps a router's PPPoE login and a hotspot registration of the
+	// same MAC apart.
 	const q = `
 		UPDATE subscriber_session_history h
 		SET stop_time = successor.start_time,
@@ -478,13 +514,22 @@ func (s *FUPStore) CloseSupersededSessions(ctx context.Context) (int64, error) {
 			    ON b.subscriber_id  = a.subscriber_id
 			   AND b.nas_ip_address = a.nas_ip_address
 			   AND b.start_time     > a.start_time
+			   AND b.mab            = a.mab
 			 WHERE a.stop_time IS NULL
+			   AND (b.device_mac = a.device_mac
+			        OR (a.device_mac IS NULL
+			            AND $1::int + COALESCE((
+			                SELECT SUM(sp.quantity)
+			                  FROM subscriber_products sp
+			                  JOIN products pr ON pr.id = sp.product_id
+			                 WHERE sp.subscriber_id = a.subscriber_id AND sp.status = 'active'
+			                   AND pr.adds_connections), 0) <= 1))
 			 GROUP BY a.id, a.start_time
 		) AS successor
 		WHERE h.id = successor.id AND h.start_time = successor.row_start
 		  AND h.stop_time IS NULL`
 
-	tag, err := s.pool.Exec(ctx, q)
+	tag, err := s.pool.Exec(ctx, q, billing.IncludedConnections)
 	if err != nil {
 		return 0, fmt.Errorf("db: close superseded sessions: %w", err)
 	}

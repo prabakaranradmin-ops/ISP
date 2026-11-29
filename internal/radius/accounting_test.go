@@ -13,6 +13,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -32,9 +33,10 @@ var acctSecret = []byte("acct-testing123")
 type acctRecorder struct {
 	mu sync.Mutex
 
-	starts  []acctStartCall
-	updates []acctOctetCall
-	stops   []acctStopCall
+	starts   []acctStartCall
+	updates  []acctOctetCall
+	stops    []acctStopCall
+	restarts []acctRestartCall
 
 	// matched is what Update/Stop report; false models a record arriving for a
 	// session this system has no open row for.
@@ -84,6 +86,28 @@ func (s *acctRecorder) StopSession(_ context.Context, sessionID string, in, out 
 	}
 	s.stops = append(s.stops, acctStopCall{sessionID, in, out, cause})
 	return s.matched, nil
+}
+
+type acctRestartCall struct {
+	NASIP string
+	By    time.Time
+	Cause string
+}
+
+func (s *acctRecorder) CloseNASSessions(_ context.Context, nasIP string, by time.Time, cause string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return 0, s.err
+	}
+	s.restarts = append(s.restarts, acctRestartCall{nasIP, by, cause})
+	return 3, nil
+}
+
+func (s *acctRecorder) restartCalls() []acctRestartCall {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]acctRestartCall(nil), s.restarts...)
 }
 
 func (s *acctRecorder) snapshot() ([]acctStartCall, []acctOctetCall, []acctStopCall) {
@@ -176,6 +200,7 @@ type acctOpts struct {
 	Cause           rfc2866.AcctTerminateCause
 	OmitSessionID   bool
 	CallingStation  string
+	DelaySeconds    uint32
 }
 
 func acctRequest(t *testing.T, o acctOpts) *radius.Request {
@@ -247,6 +272,11 @@ func acctRequest(t *testing.T, o acctOpts) *radius.Request {
 	if o.CallingStation != "" {
 		if err := rfc2865.CallingStationID_SetString(pkt, o.CallingStation); err != nil {
 			t.Fatalf("set Calling-Station-Id: %v", err)
+		}
+	}
+	if o.DelaySeconds > 0 {
+		if err := rfc2866.AcctDelayTime_Set(pkt, rfc2866.AcctDelayTime(o.DelaySeconds)); err != nil {
+			t.Fatalf("set Acct-Delay-Time: %v", err)
 		}
 	}
 
@@ -654,6 +684,8 @@ func TestFR_AAA_003_NASIsAlwaysAcknowledged(t *testing.T) {
 			SessionID: "s", Username: "pppoe@isp", Status: rfc2866.AcctStatusType_Value_Stop}},
 		{"accounting-on", &acctRecorder{matched: true}, acctOpts{
 			SessionID: "s", Status: rfc2866.AcctStatusType_Value_AccountingOn}},
+		{"accounting-on, store failure", &acctRecorder{err: errAcctBoom}, acctOpts{
+			Status: rfc2866.AcctStatusType_Value_AccountingOn, OmitSessionID: true}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -693,6 +725,90 @@ func TestFR_AAA_003_UnmatchedRecordsAreCounted(t *testing.T) {
 	if got := acctCounter(t, radiusAcctUnmatched); got != before+1 {
 		t.Errorf("radius_acct_unmatched_total: want +1, got %v — a Stop with no open session "+
 			"loses that session's usage and must not pass silently", got-before)
+	}
+}
+
+// ── A NAS restarting ────────────────────────────────────────────────────────
+
+// TestFR_AAA_003_ANASRestartClosesItsSessions — Accounting-On says the NAS
+// has booted and Accounting-Off that it is going down; either way the
+// sessions it had are over and their Stops are never coming. They used to be
+// acknowledged and left open for good.
+func TestFR_AAA_003_ANASRestartClosesItsSessions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts    acctOpts
+		nas     string
+		cause   string
+		delay   time.Duration
+		outcome string
+	}{
+		"accounting-on": {
+			opts: acctOpts{Status: rfc2866.AcctStatusType_Value_AccountingOn, NASIP: "10.10.0.1"},
+			nas:  "10.10.0.1", cause: "NAS-Reboot",
+		},
+		// Sent at boot and retried while the server was unreachable: the
+		// sessions it closes are those from before it was first sent.
+		"accounting-on, delivered late": {
+			opts: acctOpts{Status: rfc2866.AcctStatusType_Value_AccountingOn, NASIP: "10.10.0.1", DelaySeconds: 90},
+			nas:  "10.10.0.1", cause: "NAS-Reboot", delay: 90 * time.Second,
+		},
+		"accounting-off": {
+			opts: acctOpts{Status: rfc2866.AcctStatusType_Value_AccountingOff, NASIP: "10.10.0.1"},
+			nas:  "10.10.0.1", cause: "Admin-Reboot",
+		},
+		"accounting-off saying why": {
+			opts: acctOpts{Status: rfc2866.AcctStatusType_Value_AccountingOff, NASIP: "10.10.0.1",
+				Cause: rfc2866.AcctTerminateCause_Value_AdminReset},
+			nas: "10.10.0.1", cause: "Admin-Reset",
+		},
+		// Named the way its sessions were recorded, so the same ones match.
+		"no NAS-IP-Address": {
+			opts: acctOpts{Status: rfc2866.AcctStatusType_Value_AccountingOn},
+			nas:  "203.0.113.7", cause: "NAS-Reboot",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &acctRecorder{matched: true}
+			d := acctDaemon(t, store)
+			w := &acctWriter{}
+			before := acctCounter(t, radiusAcctRestartClosed)
+			tc.opts.OmitSessionID = true
+			d.handleAccounting(context.Background(), w, acctRequest(t, tc.opts))
+			sent := time.Now().Add(-tc.delay)
+
+			if got := w.last(); got == nil || got.Code != radius.CodeAccountingResponse {
+				t.Fatalf("want Accounting-Response, got %v", got)
+			}
+			calls := store.restartCalls()
+			if len(calls) != 1 {
+				t.Fatalf("want one close of the NAS's sessions, got %+v", calls)
+			}
+			c := calls[0]
+			if c.NASIP != tc.nas || c.Cause != tc.cause {
+				t.Errorf("closed %s with cause %q; want %s, %q", c.NASIP, c.Cause, tc.nas, tc.cause)
+			}
+			if off := sent.Sub(c.By); off < -2*time.Second || off > 2*time.Second {
+				t.Errorf("closed sessions started up to %v; want about %v", c.By, sent)
+			}
+			if got := acctCounter(t, radiusAcctRestartClosed); got != before+3 {
+				t.Errorf("radius_acct_nas_restart_sessions_closed_total: +%v, want +3", got-before)
+			}
+		})
+	}
+}
+
+// TestFR_AAA_003_AStopThatGivesNoCauseRecordsNone — the attribute's String
+// for a missing cause is "AcctTerminateCause(0)", which was being stored
+// and shown under "Ended because".
+func TestFR_AAA_003_AStopThatGivesNoCauseRecordsNone(t *testing.T) {
+	store := &acctRecorder{matched: true}
+	d := acctDaemon(t, store)
+	d.handleAccounting(context.Background(), &acctWriter{}, acctRequest(t, acctOpts{
+		SessionID: "no-cause", Username: "pppoe@isp", Status: rfc2866.AcctStatusType_Value_Stop,
+	}))
+	_, _, stops := store.snapshot()
+	if len(stops) != 1 || stops[0].Cause != "" {
+		t.Errorf("stops %+v; want one with no cause", stops)
 	}
 }
 

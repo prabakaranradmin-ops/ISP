@@ -62,7 +62,7 @@
     </tbody>
   </table>
 </div>
-<p class="muted small">A connection whose device shows "not recorded" started before this report existed, or came from a router that does not send its MAC. One that has really ended but still shows here is cleared when you disconnect it: the router answers that it has no such session, and the row is closed.</p>
+<p class="muted small">A connection whose device shows "not recorded" started before this report existed, or came from a router that does not send its MAC. One that has really ended but still shows here is cleared when you disconnect it: the router answers that it has no such session, and the row is closed. A router that announces its restart (RADIUS Accounting-On) clears every session it had; not every router does.</p>
 {{end}}
 {{else}}
 <form class="searchbar" method="get" action="/staff/sessions">

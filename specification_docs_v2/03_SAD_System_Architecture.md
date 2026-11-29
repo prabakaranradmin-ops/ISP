@@ -165,8 +165,23 @@ NAS → UDP :1813 → Worker
 > legitimately opens a new row mid-cycle while the quota is per-cycle. That
 > makes closing sessions a correctness concern rather than housekeeping: a
 > row left open by a missing Accounting-Stop keeps contributing its octets
-> forever and throttles the subscriber early. `CloseSupersededSessions`
-> exists for exactly that.
+> forever and throttles the subscriber early. Three things close such rows,
+> each on evidence that the session has ended:
+> - Accounting-On or -Off from a NAS closes every session it held that
+>   started before it sent the record;
+> - `CloseSupersededSessions` (hourly) closes a session when the same device
+>   (Calling-Station-Id, or the MAC for MAB) has since started another for
+>   the same subscriber on the same NAS. A row with no device, from before
+>   migration 077, is closed by any newer password session there only while
+>   the subscriber pays for one connection;
+> - a CoA or Disconnect-Request answered "no such session" (Error-Cause 503)
+>   closes that one.
+>
+> Closing too eagerly is the worse error: a closed row no longer matches the
+> live session's interim updates, CoA and disconnects stop reaching it, and
+> it drops out of the connection count. A subscriber's newer session on the
+> same NAS is not evidence on its own, since a registered phone on the
+> MikroTik's hotspot, or a second line they pay for, is one too.
 
 ### Notification Dispatch Path
 ```

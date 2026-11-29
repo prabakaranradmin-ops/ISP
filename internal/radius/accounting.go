@@ -42,7 +42,21 @@ var (
 		Name: "radius_acct_unmatched_total",
 		Help: "Interim/Stop records with no matching open session",
 	})
+	radiusAcctRestartClosed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "radius_acct_nas_restart_sessions_closed_total",
+		Help: "Sessions closed because their NAS sent Accounting-On or Accounting-Off",
+	})
 )
+
+// NASRestartCloser closes the sessions a NAS held when it restarted.
+// Optional, found on the AccountingStore by type assertion, so a store
+// without it still records sessions. Satisfied by *db.FUPStore.
+type NASRestartCloser interface {
+	// CloseNASSessions closes every open session on nasIP that started at
+	// or before by, recording by as when it stopped and cause as why, and
+	// reports how many it closed.
+	CloseNASSessions(ctx context.Context, nasIP string, by time.Time, cause string) (int64, error)
+}
 
 // AccountingStore persists the session lifecycle. Satisfied by *db.FUPStore.
 type AccountingStore interface {
@@ -129,12 +143,11 @@ func (d *RadiusDaemon) handleAccounting(ctx context.Context, w radius.ResponseWr
 	statusType := rfc2866.AcctStatusType_Get(r.Packet)
 	status := acctStatusLabel(statusType)
 
-	// Accounting-On/Off announce a NAS rebooting. They carry no session, and
-	// answering them is the whole handling they need — the stale sessions such a
-	// reboot leaves open are a separate cleanup concern, not this packet's job.
+	// Accounting-On/Off carry no session: they say the NAS has booted, or is
+	// about to go down, and so holds none of the sessions it had.
 	if statusType == rfc2866.AcctStatusType_Value_AccountingOn ||
 		statusType == rfc2866.AcctStatusType_Value_AccountingOff {
-		radiusAcctProcessed.WithLabelValues(status, "acknowledged").Inc()
+		d.acctNASRestart(ctx, r, statusType, status)
 		return
 	}
 
@@ -328,8 +341,7 @@ func (d *RadiusDaemon) acctUpdate(ctx context.Context, sessionID, status string,
 }
 
 func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, sessionID, status string, in, out int64) {
-	cause := rfc2866.AcctTerminateCause_Get(r.Packet).String()
-	matched, err := d.acctDB.StopSession(ctx, sessionID, in, out, cause)
+	matched, err := d.acctDB.StopSession(ctx, sessionID, in, out, terminateCause(r.Packet))
 	if err != nil {
 		radiusAcctProcessed.WithLabelValues(status, "error").Inc()
 		log.Error().Err(err).Str("session_id", sessionID).Msg("radius: accounting stop persist failed")
@@ -347,6 +359,77 @@ func (d *RadiusDaemon) acctStop(ctx context.Context, r *radius.Request, sessionI
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session cleanup failed")
 		}
 	}
+}
+
+// terminateCause names the record's Acct-Terminate-Cause, or "" when it has
+// none. The attribute's own String gives "AcctTerminateCause(0)" for a
+// missing one, which is what used to be stored, and shown under "Ended
+// because", for every Stop that did not say.
+func terminateCause(p *radius.Packet) string {
+	cause, err := rfc2866.AcctTerminateCause_Lookup(p)
+	if err != nil {
+		return ""
+	}
+	return cause.String()
+}
+
+// acctNASRestart closes the sessions a NAS had open when it sent
+// Accounting-On (it has booted, so it holds none) or Accounting-Off (it is
+// going down, so it is about to hold none).
+//
+// Their Accounting-Stops are never coming, and nothing else closed them, so
+// every subscriber on a NAS that lost power stayed open in session history
+// for good: the FUP scanner went on summing their last counters, throttles
+// and disconnects were sent to sessions that no longer existed, and each row
+// counted against the subscriber's connection limit.
+//
+// Only sessions that started before the NAS sent the record are closed; a
+// later one is a session it granted since booting. The NAS's Event-Timestamp
+// is not used to tell when that was: Accounting-On goes out at boot, before a
+// router with no battery-backed clock has set its time, so it can be years
+// out. Acct-Delay-Time, how long the NAS has been trying to deliver the
+// record, is relative and does not depend on its clock.
+//
+// A NAS that sends its sessions' Stops after its Accounting-Off finds them
+// closed already: those count as unmatched, and the rows keep their last
+// interim counters. Stops normally come first, and closing on Off is what
+// FreeRADIUS does too; the alternative, waiting for the next Accounting-On,
+// leaves the rows open for as long as the NAS is down.
+//
+// The live_sessions cache is left alone: its readers ignore a row with no
+// update for SessionTTL, and a redial replaces it.
+func (d *RadiusDaemon) acctNASRestart(ctx context.Context, r *radius.Request, statusType rfc2866.AcctStatusType, status string) {
+	closer, ok := d.acctDB.(NASRestartCloser)
+	if !ok {
+		radiusAcctProcessed.WithLabelValues(status, "no_store").Inc()
+		return
+	}
+	nasIP := accountingNASIP(r)
+	if nasIP == "" {
+		radiusAcctProcessed.WithLabelValues(status, "no_nas").Inc()
+		return
+	}
+	sent := time.Now().Add(-time.Duration(rfc2866.AcctDelayTime_Get(r.Packet)) * time.Second)
+	cause := terminateCause(r.Packet)
+	if cause == "" {
+		// RFC 2866 §5.10's names: Admin-Reboot is "ending service on the NAS,
+		// for example prior to rebooting", which is what Accounting-Off says.
+		cause = rfc2866.AcctTerminateCause_Value_NASReboot.String()
+		if statusType == rfc2866.AcctStatusType_Value_AccountingOff {
+			cause = rfc2866.AcctTerminateCause_Value_AdminReboot.String()
+		}
+	}
+	closed, err := closer.CloseNASSessions(ctx, nasIP, sent, cause)
+	if err != nil {
+		radiusAcctProcessed.WithLabelValues(status, "error").Inc()
+		log.Error().Err(err).Str("nas", nasIP).Str("status", status).
+			Msg("radius: closing the sessions of a restarted NAS failed")
+		return
+	}
+	radiusAcctProcessed.WithLabelValues(status, "persisted").Inc()
+	radiusAcctRestartClosed.Add(float64(closed))
+	log.Info().Str("nas", nasIP).Str("status", status).Int64("closed", closed).
+		Msg("radius: NAS restarted; closed the sessions it held")
 }
 
 // resolveAccountingSubscriber maps the record's User-Name to the subscriber
