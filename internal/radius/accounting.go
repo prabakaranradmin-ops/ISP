@@ -339,6 +339,8 @@ func (d *RadiusDaemon) acctStart(ctx context.Context, r *radius.Request, session
 			BytesTotal:   int64(sub.VolumeGB) * bytesPerGB,
 			SpeedProfile: sub.RateLimitStr,
 			FUPThrottled: sub.FUPActive,
+			DeviceMAC:    start.DeviceMAC,
+			MAB:          start.MAB,
 		})
 		if err != nil {
 			log.Warn().Err(err).Str("session_id", sessionID).Msg("radius: live session tracking failed")
@@ -426,7 +428,7 @@ func terminateCause(p *radius.Packet) string {
 // leaves the rows open for as long as the NAS is down.
 //
 // The live_sessions cache is left alone: its readers ignore a row with no
-// update for SessionTTL, and a redial replaces it.
+// update for SessionTTL, and a redial from the same device replaces it.
 func (d *RadiusDaemon) acctNASRestart(ctx context.Context, r *radius.Request, statusType rfc2866.AcctStatusType, status string) {
 	closer, ok := d.acctDB.(NASRestartCloser)
 	if !ok {

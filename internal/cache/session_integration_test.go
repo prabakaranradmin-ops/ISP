@@ -17,6 +17,7 @@ package cache_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -413,9 +414,11 @@ func TestSessionStore_InterimUpdateRefreshesStaleness(t *testing.T) {
 }
 
 // TestSessionStore_ReconnectReplacesPriorSession verifies a subscriber
-// reconnecting (new Acct-Session-Id, no Stop for the old one) replaces the
-// previous row rather than colliding on the subscriber_id primary key, and
-// that the stale byte counters do not carry over into the new session.
+// reconnecting (new Acct-Session-Id, no Stop for the old one) reads as the
+// new session, and that the stale byte counters do not carry over into it.
+// The old row stays until it ages out: it is on another NAS, so it may be a
+// second connection (see TestSessionStore_ARedialFromTheSameDeviceReplacesItsRow
+// for when it is replaced).
 func TestSessionStore_ReconnectReplacesPriorSession(t *testing.T) {
 	store, _ := newStore(t)
 	ctx := context.Background()
@@ -442,6 +445,170 @@ func TestSessionStore_ReconnectReplacesPriorSession(t *testing.T) {
 	}
 	if got.BytesIn != 0 || got.BytesOut != 0 {
 		t.Errorf("a new session must start from zero, got in=%d out=%d", got.BytesIn, got.BytesOut)
+	}
+}
+
+// TestSessionStore_OneConnectionEndingLeavesTheOtherOnline — a subscriber
+// holding two connections (a second paid line, or a registered phone on the
+// hotspot of the MikroTik that also serves their home router) is online
+// until both have ended, and each connection's updates reach its own record.
+//
+// There used to be one row per subscriber. The second Start overwrote the
+// first, and the second's Stop deleted the row, so a subscriber whose phone
+// left the hotspot read as offline everywhere while their home line ran on.
+// "Online" is also what a suspension checks before it sends a disconnect,
+// so suspending that subscriber left the home line at full service.
+func TestSessionStore_OneConnectionEndingLeavesTheOtherOnline(t *testing.T) {
+	store, _ := newStore(t)
+	ctx := context.Background()
+
+	putSession(ctx, t, store, 111, 222) // the home line: sess-live-001 on 10.10.0.1
+	phone := radius.SessionRef{NASIP: "10.10.0.1", SessionID: "sess-phone"}
+	if err := store.Put(ctx, radius.LiveSession{
+		SessionID: phone.SessionID, SubscriberID: testSubscriberID,
+		NasIP: phone.NASIP, AssignedIP: "100.64.12.9", SpeedProfile: "100M/100M",
+	}); err != nil {
+		t.Fatalf("Put the phone's session: %v", err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got == nil || got.SessionID != phone.SessionID {
+		t.Fatalf("with both up, the newest connection is the one shown: %+v %v", got, err)
+	}
+
+	// The home line's next interim reaches the home line.
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "sess-live-001"}, 333, 444); err != nil {
+		t.Fatalf("UpdateOctets: %v", err)
+	}
+	// The phone leaves the hotspot.
+	if err := store.DeleteBySessionID(ctx, phone); err != nil {
+		t.Fatalf("DeleteBySessionID: %v", err)
+	}
+
+	got, err := store.Get(ctx, testSubscriberID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got == nil {
+		t.Fatal("the home line is still connected, but the subscriber reads as offline")
+	}
+	if got.SessionID != "sess-live-001" || got.BytesIn != 333 || got.BytesOut != 444 {
+		t.Errorf("want the home line with its own counters (333/444), got %+v", got)
+	}
+	// What a suspension asks before it sends the disconnect.
+	if summary, err := store.GetActiveSession(ctx, testSubscriberID); err != nil || summary == nil || summary.NasIP != "10.10.0.1" {
+		t.Errorf("a suspension now would find no session to end: %+v %v", summary, err)
+	}
+}
+
+// liveSessionIDs lists the subscriber's live_sessions rows by session id.
+func liveSessionIDs(ctx context.Context, t *testing.T, pool *pgxpool.Pool) []string {
+	t.Helper()
+	rows, err := pool.Query(ctx,
+		`SELECT session_id FROM live_sessions WHERE subscriber_id = $1 ORDER BY session_id`, testSubscriberID)
+	if err != nil {
+		t.Fatalf("list rows: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, sid)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// TestSessionStore_ARedialFromTheSameDeviceReplacesItsRow — a router
+// redialling after its Accounting-Stop was lost replaces its own old row, as
+// the one-row-per-subscriber table used to, and nothing else: not another
+// device's session beside it, not the same device's session on another NAS
+// or by another kind of login, and not a session with no device, which
+// cannot be told from a second line.
+func TestSessionStore_ARedialFromTheSameDeviceReplacesItsRow(t *testing.T) {
+	store, pool := newStore(t)
+	ctx := context.Background()
+	put := func(sid, nas, mac string, mab bool) {
+		t.Helper()
+		if err := store.Put(ctx, radius.LiveSession{
+			SessionID: sid, SubscriberID: testSubscriberID, NasIP: nas, DeviceMAC: mac, MAB: mab,
+		}); err != nil {
+			t.Fatalf("Put %s: %v", sid, err)
+		}
+	}
+	const router, phone = "AA:BB:CC:00:00:01", "AA:BB:CC:00:00:02"
+	put("router-1", "10.10.0.1", router, false)
+	put("phone-1", "10.10.0.1", phone, true)
+	put("router-elsewhere", "10.10.0.2", router, false)
+	put("router-by-mac", "10.10.0.1", router, true)
+	put("no-device-1", "10.10.0.1", "", false)
+
+	put("router-2", "10.10.0.1", router, false) // the router redials
+	put("no-device-2", "10.10.0.1", "", false)
+
+	got := fmt.Sprint(liveSessionIDs(ctx, t, pool))
+	if want := "[no-device-1 no-device-2 phone-1 router-2 router-by-mac router-elsewhere]"; got != want {
+		t.Errorf("rows after the redial:\n want %s\n got  %s", want, got)
+	}
+}
+
+// TestSessionStore_TwoConnectionsSharingAnIDKeepTheirOwnCounters — the
+// record's own subscriber is matched by User-Name only when its NAS has no
+// row for the session id. Two of a subscriber's NASes that happened to issue
+// one id would otherwise both take every update either of them sent.
+func TestSessionStore_TwoConnectionsSharingAnIDKeepTheirOwnCounters(t *testing.T) {
+	store, pool := newStore(t)
+	ctx := context.Background()
+	for _, nas := range []string{"10.10.0.1", "10.10.0.2"} {
+		if err := store.Put(ctx, radius.LiveSession{SessionID: "shared", SubscriberID: testSubscriberID, NasIP: nas}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.UpdateOctets(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "shared", Username: "live@isp"}, 5, 6); err != nil {
+		t.Fatal(err)
+	}
+	var in2, out2 int64
+	if err := pool.QueryRow(ctx,
+		`SELECT bytes_in, bytes_out FROM live_sessions WHERE nas_ip = '10.10.0.2' AND session_id = 'shared'`).Scan(&in2, &out2); err != nil {
+		t.Fatal(err)
+	}
+	if in2 != 0 || out2 != 0 {
+		t.Errorf("one NAS's update reached the other NAS's session: %d/%d", in2, out2)
+	}
+	if err := store.DeleteBySessionID(ctx, radius.SessionRef{NASIP: "10.10.0.1", SessionID: "shared", Username: "live@isp"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(liveSessionIDs(ctx, t, pool)); got != "[shared]" {
+		t.Errorf("one NAS's Stop must end only its own session, rows left: %s", got)
+	}
+}
+
+// TestSessionStore_ANASReissuingASessionIDMovesItsRow — a NAS that restarts
+// its session ids and gives one still live here to another subscriber has
+// ended the old session; the row is the new subscriber's from then on, as
+// in session history (session-id-reused).
+func TestSessionStore_ANASReissuingASessionIDMovesItsRow(t *testing.T) {
+	store, pool := newStore(t)
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO subscribers
+			(id, caf_number, username, password_hash, mobile_number, plan_id, status, registered_state, plan_expiry)
+		VALUES (43, 'CAF-LIVE-043', 'other@isp', '$2a$12$seedhash', '+919000000043', 1, 'active', 'TN',
+		        now() + interval '30 days')`); err != nil {
+		t.Fatalf("seed the second subscriber: %v", err)
+	}
+	putSession(ctx, t, store, 111, 222)
+	if err := store.Put(ctx, radius.LiveSession{SessionID: "sess-live-001", SubscriberID: 43, NasIP: "10.10.0.1"}); err != nil {
+		t.Fatalf("Put the reissued id: %v", err)
+	}
+	if got, err := store.Get(ctx, 43); err != nil || got == nil || got.BytesIn != 0 {
+		t.Errorf("the new holder of the id should be online from zero: %+v %v", got, err)
+	}
+	if got, err := store.Get(ctx, testSubscriberID); err != nil || got != nil {
+		t.Errorf("the old holder's session ended when the NAS reissued its id: %+v %v", got, err)
 	}
 }
 

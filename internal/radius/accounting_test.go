@@ -438,6 +438,8 @@ func TestFR_AAA_003_HotspotSessionIsAttributedViaMAC(t *testing.T) {
 func TestFR_HSP_002_EachSessionRecordsItsDevice(t *testing.T) {
 	store := &acctRecorder{matched: true}
 	d := acctDaemon(t, store)
+	live := &acctLiveRecorder{}
+	d.SetLiveSessionStore(live)
 	ctx := context.Background()
 	for _, o := range []acctOpts{
 		{SessionID: "pppoe", Username: "pppoe@isp", CallingStation: "d4-ca-6d-01-02-03"},
@@ -469,6 +471,41 @@ func TestFR_HSP_002_EachSessionRecordsItsDevice(t *testing.T) {
 			t.Errorf("%s recorded device %q mab=%v, want %q mab=%v", s.SessionID, s.DeviceMAC, s.MAB, w.mac, w.mab)
 		}
 	}
+	// The live-session cache gets the same device: it is how a router's
+	// redial replaces its own row there and nobody else's.
+	puts := live.snapshot()
+	if len(puts) != len(want) {
+		t.Fatalf("%d live sessions written, want %d", len(puts), len(want))
+	}
+	for _, p := range puts {
+		w := want[p.SessionID]
+		if p.DeviceMAC != w.mac || p.MAB != w.mab {
+			t.Errorf("%s cached device %q mab=%v, want %q mab=%v", p.SessionID, p.DeviceMAC, p.MAB, w.mac, w.mab)
+		}
+	}
+}
+
+// acctLiveRecorder records what the daemon writes to the live-session cache.
+type acctLiveRecorder struct {
+	mu   sync.Mutex
+	puts []LiveSession
+}
+
+func (l *acctLiveRecorder) Put(_ context.Context, s LiveSession) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.puts = append(l.puts, s)
+	return nil
+}
+
+func (l *acctLiveRecorder) UpdateOctets(context.Context, SessionRef, int64, int64) error { return nil }
+
+func (l *acctLiveRecorder) DeleteBySessionID(context.Context, SessionRef) error { return nil }
+
+func (l *acctLiveRecorder) snapshot() []LiveSession {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]LiveSession(nil), l.puts...)
 }
 
 // acctGrantMeter records voucher-session metering.

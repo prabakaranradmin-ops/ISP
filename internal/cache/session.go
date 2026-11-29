@@ -100,26 +100,45 @@ func (p *PortalView) GetActiveSession(ctx context.Context, subscriberID int) (*p
 	return p.store.PortalSession(ctx, subscriberID)
 }
 
-// Put stores a session at Accounting-Start (or overwrites a stale one for the
-// same subscriber that never got a matching Accounting-Stop). Takes
-// radius.LiveSession, not the richer Session this package reads back — the
-// byte counters and quota Session additionally carries are populated by
-// UpdateOctets and the plan lookup respectively, not known yet at
-// Accounting-Start.
+// Put stores a session at Accounting-Start. Takes radius.LiveSession, not the
+// richer Session this package reads back — the byte counters and quota
+// Session additionally carries are populated by UpdateOctets and the plan
+// lookup respectively, not known yet at Accounting-Start.
+//
+// There is a row per session, keyed as radius.SessionRef keys one: a
+// subscriber can hold several connections at once (migration 078 says why
+// this used to be one row per subscriber, and what that broke). The same NAS
+// reissuing a session id takes over its row, as it does in session history.
+//
+// A new session from the same device on the same NAS, under the same
+// subscriber and the same kind of login, replaces that device's older row:
+// the older session ended without an Accounting-Stop, which is a router
+// redialling after a NAS reboot or a lost datagram. This is the rule
+// db.FUPStore.CloseSupersededSessions applies to session history. A session
+// with no device cannot be matched that way; its row ages out after
+// SessionTTL like any other whose updates stopped.
 func (s *SessionStore) Put(ctx context.Context, sess radius.LiveSession) error {
 	const q = `
+		WITH superseded AS (
+			DELETE FROM live_sessions
+			 WHERE subscriber_id = $1 AND nas_ip = $3 AND session_id <> $2
+			   AND device_mac <> '' AND device_mac = $8 AND mab = $9
+		)
 		INSERT INTO live_sessions
 			(subscriber_id, session_id, nas_ip, assigned_ip, bytes_in, bytes_out,
-			 bytes_total, speed_profile, fup_throttled, started_at, updated_at)
-		VALUES ($1, $2, $3, $4, 0, 0, $5, $6, $7, now(), now())
-		ON CONFLICT (subscriber_id) DO UPDATE SET
-			session_id = EXCLUDED.session_id, nas_ip = EXCLUDED.nas_ip,
+			 bytes_total, speed_profile, fup_throttled, device_mac, mab,
+			 started_at, updated_at)
+		VALUES ($1, $2, $3, $4, 0, 0, $5, $6, $7, $8, $9, now(), now())
+		ON CONFLICT (nas_ip, session_id) DO UPDATE SET
+			subscriber_id = EXCLUDED.subscriber_id,
 			assigned_ip = EXCLUDED.assigned_ip, bytes_in = 0, bytes_out = 0,
 			bytes_total = EXCLUDED.bytes_total,
 			speed_profile = EXCLUDED.speed_profile, fup_throttled = EXCLUDED.fup_throttled,
+			device_mac = EXCLUDED.device_mac, mab = EXCLUDED.mab,
 			started_at = EXCLUDED.started_at, updated_at = now()`
 	if _, err := s.pool.Exec(ctx, q, sess.SubscriberID, sess.SessionID, sess.NasIP,
-		sess.AssignedIP, sess.BytesTotal, sess.SpeedProfile, sess.FUPThrottled); err != nil {
+		sess.AssignedIP, sess.BytesTotal, sess.SpeedProfile, sess.FUPThrottled,
+		sess.DeviceMAC, sess.MAB); err != nil {
 		return fmt.Errorf("cache: store session for subscriber %d: %w", sess.SubscriberID, err)
 	}
 	return nil
@@ -145,13 +164,20 @@ func (s *SessionStore) UpdateOctets(ctx context.Context, ref radius.SessionRef, 
 
 // liveSessionRef selects the row a radius.SessionRef names, with $1 the
 // session id, $2 the NAS and $3 the record's User-Name: the row for that
-// session on that NAS, or the record's own subscriber's row for it. There
-// is one row per subscriber, so the second never reaches anyone else's.
+// session on that NAS, or, when that NAS has none, the record's own
+// subscriber's row for the session id. The second covers a NAS whose
+// address changed mid-session, and never reaches anyone else's row. The
+// guard matters now that a subscriber can hold several rows: without it, a
+// session id their two NASes happened to share would update both.
 const liveSessionRef = `session_id = $1
-		  AND (nas_ip = $2 OR subscriber_id IN (SELECT id FROM subscribers WHERE username = $3::text))`
+		  AND (nas_ip = $2
+		       OR (NOT EXISTS (SELECT 1 FROM live_sessions here
+		                        WHERE here.session_id = $1 AND here.nas_ip = $2)
+		           AND subscriber_id IN (SELECT id FROM subscribers WHERE username = $3::text)))`
 
-// Delete removes a session by subscriber id — the public, subscriber-facing
-// removal path (e.g. a manual disconnect from the operations console).
+// Delete removes every session of a subscriber's — the public,
+// subscriber-facing removal path (e.g. a manual disconnect from the
+// operations console).
 func (s *SessionStore) Delete(ctx context.Context, subscriberID int) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM live_sessions WHERE subscriber_id = $1`, subscriberID); err != nil {
 		return fmt.Errorf("cache: delete session for subscriber %d: %w", subscriberID, err)
@@ -174,12 +200,17 @@ func (s *SessionStore) DeleteBySessionID(ctx context.Context, ref radius.Session
 // sweep (see NewStalenessSweeper): a row can be up to one sweep interval
 // past SessionTTL before the sweep reaches it, and a read must never report
 // a subscriber online past the TTL a stale accounting stream implies.
+//
+// A subscriber holding several connections is online while any of them is,
+// and the newest is the one returned.
 func (s *SessionStore) get(ctx context.Context, subscriberID int) (*Session, error) {
 	const q = `
 		SELECT session_id, subscriber_id, nas_ip, assigned_ip, bytes_in, bytes_out,
 		       bytes_total, speed_profile, fup_throttled, started_at
 		FROM live_sessions
-		WHERE subscriber_id = $1 AND updated_at > now() - ($2 * interval '1 second')`
+		WHERE subscriber_id = $1 AND updated_at > now() - ($2 * interval '1 second')
+		ORDER BY started_at DESC, nas_ip, session_id
+		LIMIT 1`
 	var sess Session
 	err := s.pool.QueryRow(ctx, q, subscriberID, SessionTTL.Seconds()).Scan(
 		&sess.SessionID, &sess.SubscriberID, &sess.NasIP, &sess.AssignedIP,

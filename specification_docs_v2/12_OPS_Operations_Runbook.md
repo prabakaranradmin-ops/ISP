@@ -102,8 +102,8 @@ Use when a plan configuration error has incorrectly triggered FUP throttling acr
 # Step 1: Count and list the affected live sessions
 psql -d isp_bss_oss -c "SELECT count(*) FROM live_sessions WHERE fup_throttled;"
 
-psql -d isp_bss_oss -At -c \
-  "SELECT l.session_id
+psql -d isp_bss_oss -At -F ' ' -c \
+  "SELECT l.session_id, l.nas_ip
      FROM live_sessions l
      JOIN subscribers s ON s.id = l.subscriber_id
     WHERE l.fup_throttled AND s.plan_id = {PLAN_ID};" > /tmp/fup_sessions.txt
@@ -111,8 +111,10 @@ psql -d isp_bss_oss -At -c \
 # Step 2: Remove the throttle per session (audited, and each enqueues its own
 # restoring CoA). Paced deliberately — a few hundred at once floods the
 # network_commands queue and the NAS with simultaneous CoA-Requests.
-while read -r sid; do
-  curl -fsS -X POST "https://api.yourdomain.com/api/v1/sessions/$sid/fup-override" \
+# The NAS goes with the id: a session id is unique only per NAS, and one
+# that two NASes have open is refused with 409 when the NAS is not named.
+while read -r sid nas; do
+  curl -fsS -X POST "https://api.yourdomain.com/api/v1/sessions/$sid/fup-override?nas_ip=$nas" \
     -H "Authorization: Bearer {NOC_JWT_TOKEN}" \
     -H "Content-Type: application/json" \
     -d '{"action": "remove"}' || echo "FAILED: $sid"

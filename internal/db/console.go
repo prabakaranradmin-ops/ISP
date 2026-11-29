@@ -37,7 +37,8 @@ const liveSessionTTLSeconds = 30 * 60
 func (s *ConsoleStore) DashboardCounts(ctx context.Context) (*staffui.DashboardCounts, error) {
 	const q = `
 		SELECT
-		  (SELECT count(*) FROM live_sessions
+		  -- Subscribers, not sessions: one can hold several (migration 078).
+		  (SELECT count(DISTINCT subscriber_id) FROM live_sessions
 		    WHERE updated_at > now() - ($1 * interval '1 second')),
 		  count(*),
 		  count(*) FILTER (WHERE status = 'pending_payment'),
@@ -122,9 +123,13 @@ func (s *ConsoleStore) ListDirectory(ctx context.Context, f staffui.DirectoryFil
 	// for a filter to be forgotten. The LIKE pattern escapes the operator's
 	// own % and _ so "50%" searches for that text rather than everything.
 	const q = `
+		-- One row per online subscriber, with every address their sessions
+		-- hold: a subscriber can hold several (migration 078), and joining
+		-- the sessions themselves would list them once per connection.
 		WITH live AS (
-		  SELECT subscriber_id, assigned_ip FROM live_sessions
+		  SELECT subscriber_id, array_agg(assigned_ip) AS assigned_ips FROM live_sessions
 		   WHERE updated_at > now() - ($1 * interval '1 second')
+		   GROUP BY subscriber_id
 		),
 		churned AS (
 		  SELECT DISTINCT subscriber_id FROM subscriber_status_history
@@ -150,7 +155,7 @@ func (s *ConsoleStore) ListDirectory(ctx context.Context, f staffui.DirectoryFil
 		          OR s.mobile_number ILIKE $5 ESCAPE '\'
 		          OR s.email ILIKE $5 ESCAPE '\'
 		          OR s.caf_number = $4
-		          OR l.assigned_ip = $4
+		          OR $4 = ANY(l.assigned_ips)
 		          OR s.id = $6::int)
 		     -- The named-group filter (FR-GRP-001). EXISTS rather than a
 		     -- join: a subscriber can be in several groups, and joining
@@ -227,7 +232,9 @@ func inList(list []string, v string) bool {
 
 const defaultSessionLimit = 500
 
-// ListLiveSessions returns subscribers online now, newest session first.
+// ListLiveSessions returns the sessions live now, newest first: one row per
+// connection, so a subscriber holding two is listed twice, each with the
+// NAS a disconnect goes to.
 //
 // "Online" uses the same freshness rule as every other reader of
 // live_sessions (liveSessionTTLSeconds), so this list, the dashboard's count

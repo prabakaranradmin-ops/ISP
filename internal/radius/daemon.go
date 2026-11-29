@@ -319,6 +319,11 @@ type LiveSession struct {
 	BytesTotal   int64 // plan quota in bytes; 0 = unlimited
 	SpeedProfile string
 	FUPThrottled bool
+	// The device, as SessionStart carries it: a new session from the same
+	// device on the same NAS replaces this one's row, which is a router
+	// redialling after its Accounting-Stop was lost.
+	DeviceMAC string
+	MAB       bool
 }
 
 // SetVerifierPersistence enables the fast-verifier cache's L2 tier

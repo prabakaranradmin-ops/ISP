@@ -172,8 +172,8 @@ if [ -n "$SUB_ID" ]; then
                 VALUES (${SUB_ID}, 'demo-live-001', '10.10.0.1', '100.64.0.7',
                         1800000000000, 600000000000, 3543348019200,
                         '100M/100M', false, now() - interval '3 hours', now())
-                ON CONFLICT (subscriber_id) DO UPDATE SET
-                    session_id = EXCLUDED.session_id,
+                ON CONFLICT (nas_ip, session_id) DO UPDATE SET
+                    subscriber_id = EXCLUDED.subscriber_id,
                     bytes_in = EXCLUDED.bytes_in, bytes_out = EXCLUDED.bytes_out,
                     bytes_total = EXCLUDED.bytes_total,
                     started_at = EXCLUDED.started_at, updated_at = now();

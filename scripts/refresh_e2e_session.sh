@@ -49,8 +49,10 @@ SELECT id, 'demo-live-001', '10.10.0.1', '100.64.0.7',
        1800000000000, 600000000000, 3543348019200,
        '100M/100M', false, now() - interval '3 hours', now()
   FROM subscribers WHERE username = 'test_user'
-ON CONFLICT (subscriber_id) DO UPDATE
-   SET started_at = now() - interval '3 hours',
+-- One row per session (migration 078), so the session is the conflict key.
+ON CONFLICT (nas_ip, session_id) DO UPDATE
+   SET subscriber_id = EXCLUDED.subscriber_id,
+       started_at = now() - interval '3 hours',
        updated_at = now();
 
 -- The open accounting row a real Accounting-Start writes alongside it. The

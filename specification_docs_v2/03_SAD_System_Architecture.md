@@ -38,7 +38,7 @@ dependency of this system at all.
 | Was on Redis | Now |
 |---|---|
 | Subscriber auth cache | In-process map per service (`internal/cache`), 60s TTL |
-| Live session state | `live_sessions` table (migration 036) |
+| Live session state | `live_sessions` table (migration 036), one row per session — NAS and Acct-Session-Id — since 078 |
 | Task and dead-letter queues | `jobqueue_tasks` table (migration 037) |
 | Fast-verifier cache | In-process, with a PostgreSQL tier for restart survival (migration 046) |
 | Dedup keys, rate-limit buckets | In-process (`internal/localcache`) |
@@ -182,6 +182,14 @@ NAS → UDP :1813 → Worker
 > it drops out of the connection count. A subscriber's newer session on the
 > same NAS is not evidence on its own, since a registered phone on the
 > MikroTik's hotspot, or a second line they pay for, is one too.
+>
+> `live_sessions` follows the same rules (migration 078): a row per session,
+> so a subscriber is online while any of their connections is, and a new
+> session from the same device on the same NAS replaces that device's row.
+> It used to be one row per subscriber, and one connection ending made a
+> subscriber with two read as offline. That is what a status change checks
+> before it sends a disconnect, so a hard suspension left the other
+> connection running.
 
 ### Notification Dispatch Path
 ```

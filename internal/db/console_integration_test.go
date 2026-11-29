@@ -301,6 +301,67 @@ func TestConsole_Sessions(t *testing.T) {
 	}
 }
 
+// TestConsole_ASubscriberOnTwoConnections — a subscriber holding two
+// connections counts once on the dashboard and in the directory, is found
+// by either connection's address, and has both connections on the Sessions
+// screen, each with its own NAS to disconnect through. live_sessions held
+// one row per subscriber until migration 078, so only one was ever shown.
+func TestConsole_ASubscriberOnTwoConnections(t *testing.T) {
+	ctx := context.Background()
+	database, pool := newTestDB(t)
+	seedPlan(ctx, t, pool, 1, "Home 50M", "50M/50M", 0, "", "499.00")
+	in30d := time.Now().Add(30 * 24 * time.Hour)
+	seedSubscriber(ctx, t, pool, 1, seedOpts{Username: "alice", PlanExpiry: &in30d, MobileNumber: "+919800000001"})
+	seedSubscriber(ctx, t, pool, 2, seedOpts{Username: "bob", PlanExpiry: &in30d, MobileNumber: "+919800000002"})
+	if _, err := pool.Exec(ctx, `INSERT INTO live_sessions (subscriber_id, session_id, nas_ip, assigned_ip, started_at, updated_at) VALUES
+	    (1, 's-home',  '10.0.0.1', '100.64.0.11', now() - interval '2 hours', now()),
+	    (1, 's-phone', '10.0.0.1', '100.64.0.21', now() - interval '1 hour',  now()),
+	    (2, 's-bob',   '10.0.0.2', '100.64.0.12', now() - interval '3 hours', now())`); err != nil {
+		t.Fatalf("seed live sessions: %v", err)
+	}
+
+	store := database.Console()
+	c, err := store.DashboardCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Online != 2 {
+		t.Errorf("online counts subscribers: want 2, got %d", c.Online)
+	}
+
+	dir, err := store.ListDirectory(ctx, staffui.DirectoryFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dir.Rows) != 2 || dir.Matched != 2 || !dir.Rows[0].Online || !dir.Rows[1].Online {
+		t.Errorf("directory: want alice and bob once each, both online; got %+v", dir.Rows)
+	}
+	for _, ip := range []string{"100.64.0.11", "100.64.0.21"} {
+		p, err := store.ListDirectory(ctx, staffui.DirectoryFilter{Query: ip})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Rows) != 1 || p.Rows[0].Username != "alice" {
+			t.Errorf("search by %s: want alice once, got %+v", ip, p.Rows)
+		}
+	}
+	if p, err := store.ListDirectory(ctx, staffui.DirectoryFilter{View: "online"}); err != nil || len(p.Rows) != 2 {
+		t.Errorf("online view: want 2 subscribers, got %+v %v", p, err)
+	}
+
+	ls, err := store.ListLiveSessions(ctx, staffui.SessionFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, l := range ls {
+		got = append(got, l.Username+"/"+l.SessionID+"@"+l.NasIP)
+	}
+	if want := "[alice/s-phone@10.0.0.1 alice/s-home@10.0.0.1 bob/s-bob@10.0.0.2]"; fmt.Sprint(got) != want {
+		t.Errorf("live sessions, newest first:\n want %s\n got  %v", want, got)
+	}
+}
+
 func TestConsole_TicketQueue(t *testing.T) {
 	ctx := context.Background()
 	database, pool := newTestDB(t)

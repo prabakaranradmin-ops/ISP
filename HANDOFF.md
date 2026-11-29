@@ -376,6 +376,22 @@ is cheaper to decide before the console grows past 53 templates than after.
   If `radius_acct_unmatched_total` climbs after deploying this, look first
   at a hotspot (MAB) router whose address varies: a MAB record's User-Name
   is a MAC, so those sessions have no fallback.
+- **A subscriber on two connections stays online when one ends (2026-11-29,
+  migration 078).** `live_sessions` was keyed on the subscriber, so their
+  second connection's Start overwrote the first's row and its Stop deleted
+  the row. A subscriber whose phone left the hotspot then read as offline on
+  the dashboard, the directory, the Sessions screen, the portal and the
+  health endpoint while their home line ran on. "Online" is what a status
+  change (PATCH, bulk change, IP-pool move) and a plan-change CoA check
+  before they queue anything, so a hard suspension of that subscriber sent
+  no disconnect and left the home line at full service. The table now has
+  a row per session, keyed like session history on router and session id;
+  a new session from the same device on the same router replaces that
+  device's row, which is what the subscriber key used to do for a router
+  redialling after a lost Stop. Readers show the newest connection, and the
+  Sessions screen lists every connection with its own Disconnect.
+  `scripts/demo_up.sh` and `scripts/refresh_e2e_session.sh` upserted on the
+  old key and were updated with it.
 - **Live sessions are no longer closed by the hourly sweep (2026-11-29).**
   `CloseSupersededSessions` closed a subscriber's open row whenever they had
   a newer session on the same router. That closed the home router's live
